@@ -1,0 +1,144 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --pt-bg: #f4f7fb;
+  --pt-surface: #ffffff;
+  --pt-surface-2: #f8fafc;
+  --pt-surface-3: #eef2f7;
+  --pt-border: #e2e8f0;
+  --pt-border-strong: #cbd5e1;
+  --pt-text: #0f172a;
+  --pt-text-secondary: #334155;
+  --pt-text-muted: #64748b;
+  --pt-accent: #2563eb;
+  --pt-accent-soft: #eff6ff;
+  --pt-code-bg: #0f172a;
+  --pt-code-text: #e2e8f0;
+  --pt-grid-line: rgba(148, 163, 184, 0.14);
+}
+
+.dark {
+  --pt-bg: #0b1120;
+  --pt-surface: #111827;
+  --pt-surface-2: #172033;
+  --pt-surface-3: #1e293b;
+  --pt-border: #243045;
+  --pt-border-strong: #334155;
+  --pt-text: #f1f5f9;
+  --pt-text-secondary: #cbd5e1;
+  --pt-text-muted: #94a3b8;
+  --pt-accent: #3b82f6;
+  --pt-accent-soft: rgba(59, 130, 246, 0.14);
+  --pt-code-bg: #090e1a;
+  --pt-code-text: #e2e8f0;
+  --pt-grid-line: rgba(148, 163, 184, 0.08);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--pt-bg);
+  color: var(--pt-text);
+  font-family: "Inter", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+code,
+pre,
+.font-mono {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.surface-card {
+  background-color: var(--pt-surface);
+  border: 1px solid var(--pt-border);
+  border-radius: 10px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.dark .surface-card {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+
+.surface-panel {
+  background-color: var(--pt-surface-2);
+  border: 1px solid var(--pt-border);
+  border-radius: 8px;
+}
+
+.blueprint-grid {
+  background-color: var(--pt-bg);
+  background-image:
+    linear-gradient(to right, var(--pt-grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--pt-grid-line) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* Custom crisp scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--pt-border-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--pt-text-muted);
+}
+
+/* Find highlight */
+.pt-hl {
+  background-color: rgba(250, 204, 21, 0.45);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+.dark .pt-hl {
+  background-color: rgba(234, 179, 8, 0.35);
+  color: #fef08a;
+}
+
+.pt-hl-active {
+  background-color: #f59e0b;
+  color: #0f172a;
+  border-radius: 2px;
+  padding: 0 2px;
+  font-weight: 600;
+}
+
+@keyframes ptPulseFlash {
+  0% {
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 6px rgba(37, 99, 235, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0);
+  }
+}
+
+.pt-jump-flash {
+  animation: ptPulseFlash 0.9s ease-out;
+}

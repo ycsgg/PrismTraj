@@ -1,0 +1,1212 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  MessageSquareText,
+  FileDiff,
+  Clock,
+  Braces,
+  ChevronLeft,
+  ChevronRight,
+  Database,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { apiClient, type DataMode } from './api/client';
+import { I18nProvider, useI18n } from './i18n';
+import type {
+  ActiveTab,
+  ChangesReport,
+  DatasetSummary,
+  FileTreeNode,
+  Message,
+  PinnedTarget,
+  TimelineReport,
+  TrialIR,
+  TrialRawResponse,
+  TrialSummary,
+} from './types/traj';
+import type {
+  ABTaskPair,
+  AnalyticsSubTab,
+  AppViewMode,
+  CompareContext,
+  GroupFilter,
+  SearchHit,
+  SearchPreset,
+} from './types/analytics';
+import {
+  formatCost,
+  formatDuration,
+  formatPct,
+  formatTokens,
+  getStatusClasses,
+} from './utils/format';
+import { TopBar } from './components/TopBar';
+import { LeftSidebar } from './components/LeftSidebar';
+import { TraceView } from './components/TraceView';
+import { ChangesView } from './components/ChangesView';
+import { RightSummaryPanel } from './components/RightSummaryPanel';
+import { TimelineView } from './components/TimelineView';
+import { RawJsonContent, RawJsonModal } from './components/RawJsonModal';
+import { DatasetModal } from './components/DatasetModal';
+import { AnalyticsView } from './components/AnalyticsView';
+import { CompareView } from './components/CompareView';
+import { SearchView } from './components/SearchView';
+
+function readInitialUrlState() {
+  const p = new URLSearchParams(window.location.search);
+  const tab = p.get('tab');
+  const rawView = p.get('view');
+  const rawSub = p.get('sub');
+  const trialA = p.get('trialA') || null;
+  const trialB = p.get('trialB') || null;
+  const view: AppViewMode =
+    rawView === 'compare' && trialA && trialB
+      ? 'compare'
+      : rawView === 'analytics'
+        ? 'analytics'
+        : rawView === 'search'
+          ? 'search'
+          : 'workspace';
+  const sub: AnalyticsSubTab =
+    rawSub === 'ab' || rawSub === 'funnel' ? rawSub : 'pareto';
+  return {
+    ds: p.get('ds') || null,
+    trial: p.get('trial') || null,
+    conv: p.get('conv') || null,
+    at: p.get('at') || null,
+    hl: p.get('hl') || '',
+    q: p.get('q') || '',
+    tab: (tab === 'changes' || tab === 'timeline' || tab === 'raw' ? tab : 'trace') as ActiveTab,
+    view,
+    sub,
+    trialA,
+    trialB,
+  };
+}
+
+function PrismTrajApp() {
+  const { t } = useI18n();
+  const initialUrl = useRef(readInitialUrlState());
+
+  // Theme
+  const [dark, setDark] = useState<boolean>(() => {
+    const saved = localStorage.getItem('pt_theme');
+    if (saved === 'dark') return true;
+    if (saved === 'light') return false;
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', dark);
+    try {
+      localStorage.setItem('pt_theme', dark ? 'dark' : 'light');
+    } catch {
+      // ignore
+    }
+  }, [dark]);
+
+  // Mode & Datasets
+  const [mode, setMode] = useState<DataMode>('mock');
+  const [liveAvailable, setLiveAvailable] = useState(false);
+  const [datasets, setDatasets] = useState<DatasetSummary[]>([]);
+  const [activeDatasetId, setActiveDatasetId] = useState<string | null>(initialUrl.current.ds);
+  const [trials, setTrials] = useState<TrialSummary[]>([]);
+  const [filteredTrialIds, setFilteredTrialIds] = useState<string[]>([]);
+  const [tree, setTree] = useState<FileTreeNode | null>(null);
+  const [activeTrialId, setActiveTrialId] = useState<string | null>(initialUrl.current.trial);
+
+  // Active Trial Data
+  const [ir, setIr] = useState<TrialIR | null>(null);
+  const [timeline, setTimeline] = useState<TimelineReport | null>(null);
+  const [changes, setChanges] = useState<ChangesReport | null>(null);
+  const [loadingChanges, setLoadingChanges] = useState(false);
+  const [focusChangePath, setFocusChangePath] = useState<string | null>(null);
+  const [raw, setRaw] = useState<TrialRawResponse | null>(null);
+  const [loadingTrial, setLoadingTrial] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
+  const [reloadingDatasetId, setReloadingDatasetId] = useState<string | null>(null);
+
+  // View State
+  const [viewMode, setViewMode] = useState<AppViewMode>(initialUrl.current.view);
+  const [analyticsSubTab, setAnalyticsSubTab] = useState<AnalyticsSubTab>(initialUrl.current.sub);
+  const [abGroupA, setAbGroupA] = useState<GroupFilter>({});
+  const [abGroupB, setAbGroupB] = useState<GroupFilter>({});
+  const [compareContext, setCompareContext] = useState<CompareContext | null>(() =>
+    initialUrl.current.view === 'compare' &&
+    initialUrl.current.trialA &&
+    initialUrl.current.trialB
+      ? {
+          trialIdA: initialUrl.current.trialA,
+          trialIdB: initialUrl.current.trialB,
+        }
+      : null
+  );
+  const [rawModalOverride, setRawModalOverride] = useState<TrialRawResponse | null>(null);
+
+  // Cross-Trajectory Search State & Pending Jump
+  const [searchQuery, setSearchQuery] = useState(initialUrl.current.q);
+  const [searchPreset, setSearchPreset] = useState<SearchPreset | null>(null);
+  const [searchFocusTick, setSearchFocusTick] = useState(0);
+  const pendingJumpRef = useRef<{
+    trialId: string;
+    convId?: string;
+    msgRef?: string;
+  } | null>(null);
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>(initialUrl.current.tab);
+  const [activeConvId, setActiveConvId] = useState<string>(initialUrl.current.conv || 'main');
+  const [expandedRefs, setExpandedRefs] = useState<Set<string>>(() => new Set(['m/0/2', 'm/1/1']));
+  const [selectedRef, setSelectedRef] = useState<string | null>(initialUrl.current.at);
+  const [jumpTargetRef, setJumpTargetRef] = useState<string | null>(null);
+  const [pinnedTarget, setPinnedTarget] = useState<PinnedTarget | null>(null);
+
+  // Panels & Modals
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarWidth, setSidebarWidth] = useState(272);
+  const [datasetModalOpen, setDatasetModalOpen] = useState(false);
+  const [rawModalOpen, setRawModalOpen] = useState(false);
+  const [rawFocusSeq, setRawFocusSeq] = useState<number | null>(null);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+
+  // Find Bar
+  const [findOpen, setFindOpen] = useState(Boolean(initialUrl.current.hl));
+  const [findQuery, setFindQuery] = useState(initialUrl.current.hl);
+
+  const activeDataset = useMemo(
+    () => datasets.find((d) => d.id === activeDatasetId) ?? null,
+    [datasets, activeDatasetId]
+  );
+
+  // Load datasets list helper
+  const refreshDatasets = useCallback(async (preferredId?: string | null) => {
+    const list = await apiClient.listDatasets();
+    setDatasets(list);
+    if (list.length === 0) {
+      setActiveDatasetId(null);
+      setTrials([]);
+      setTree(null);
+      setActiveTrialId(null);
+      setIr(null);
+      setTimeline(null);
+      setChanges(null);
+      setRaw(null);
+      return;
+    }
+    const targetId =
+      (preferredId && list.some((d) => d.id === preferredId) ? preferredId : null) ??
+      list[0].id;
+    setActiveDatasetId(targetId);
+  }, []);
+
+  // Bootstrap mode detection
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const detected = await apiClient.detectMode();
+      if (cancelled) return;
+      setMode(detected.mode);
+      setLiveAvailable(detected.liveAvailable);
+      await refreshDatasets(initialUrl.current.ds);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshDatasets]);
+
+  // Load trials when activeDatasetId changes
+  useEffect(() => {
+    if (!activeDatasetId) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await apiClient.getDatasetTrials(activeDatasetId);
+        if (cancelled) return;
+        setTrials(res.trials);
+        setTree(res.tree);
+        const pendingTid = pendingJumpRef.current?.trialId;
+        const preferredTrial =
+          (pendingTid && res.trials.some((tr) => tr.id === pendingTid) ? pendingTid : null) ??
+          (activeTrialId && res.trials.some((tr) => tr.id === activeTrialId)
+            ? activeTrialId
+            : null) ??
+          (initialUrl.current.trial && res.trials.some((tr) => tr.id === initialUrl.current.trial)
+            ? initialUrl.current.trial
+            : null) ??
+          res.trials[0]?.id ??
+          null;
+        setActiveTrialId(preferredTrial);
+      } catch {
+        if (!cancelled) {
+          setTrials([]);
+          setTree(null);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeDatasetId, mode, reloadTick]);
+
+  // Load active trial IR, timeline, raw
+  useEffect(() => {
+    if (!activeTrialId) {
+      setIr(null);
+      setTimeline(null);
+      setChanges(null);
+      setRaw(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingTrial(true);
+    (async () => {
+      try {
+        const [irData, tlData, rawData] = await Promise.all([
+          apiClient.getTrialIR(activeTrialId),
+          apiClient.getTrialTimeline(activeTrialId).catch(() => null),
+          apiClient.getTrialRaw(activeTrialId).catch(() => null),
+        ]);
+        if (cancelled) return;
+        setIr(irData);
+        setTimeline(tlData);
+        setRaw(rawData);
+
+        // Apply Pending Search Hit Jump first, then Cross-Trial Pin, then URL deep-link, else smart default expansion
+        const mainConv = irData.conversations.find((c) => c.is_main) ?? irData.conversations[0];
+        const pendingJump = pendingJumpRef.current;
+        if (pendingJump && pendingJump.trialId === activeTrialId) {
+          const targetConv =
+            (pendingJump.convId &&
+              irData.conversations.find((c) => c.id === pendingJump.convId)) ||
+            mainConv;
+          if (targetConv) setActiveConvId(targetConv.id);
+          if (pendingJump.msgRef) {
+            setExpandedRefs(new Set([pendingJump.msgRef]));
+            setSelectedRef(pendingJump.msgRef);
+            setJumpTargetRef(pendingJump.msgRef);
+            setTimeout(() => setJumpTargetRef(null), 950);
+          } else {
+            const firstRef = targetConv?.segments[0]?.messages[0]?.ref ?? null;
+            setExpandedRefs(firstRef ? new Set([firstRef]) : new Set());
+            setSelectedRef(firstRef);
+          }
+          pendingJumpRef.current = null;
+        } else if (pinnedTarget) {
+          const targetConv =
+            irData.conversations.find((c) => c.id === pinnedTarget.conv_id) ?? mainConv;
+          const convMsgs = targetConv?.segments.flatMap((s) => s.messages) ?? [];
+          const match = convMsgs.find((m) => m.msg_idx === pinnedTarget.msg_idx);
+          if (targetConv) setActiveConvId(targetConv.id);
+          if (match) {
+            setExpandedRefs(new Set([match.ref]));
+            setSelectedRef(match.ref);
+            setJumpTargetRef(match.ref);
+            setTimeout(() => setJumpTargetRef(null), 950);
+          } else {
+            setExpandedRefs(new Set());
+            setSelectedRef(null);
+          }
+        } else if (initialUrl.current.at && initialUrl.current.trial === activeTrialId) {
+          const targetConv =
+            (initialUrl.current.conv &&
+              irData.conversations.find((c) => c.id === initialUrl.current.conv)) ||
+            mainConv;
+          if (targetConv) setActiveConvId(targetConv.id);
+          setExpandedRefs(new Set([initialUrl.current.at]));
+          setSelectedRef(initialUrl.current.at);
+          initialUrl.current.at = null;
+        } else {
+          if (mainConv) setActiveConvId(mainConv.id);
+          // Default: expand first diagnostic message or first Edit/Bash assistant turn for immediate rich inspection
+          const convMsgs = mainConv?.segments.flatMap((s) => s.messages) ?? [];
+          const defaultExpand = new Set<string>();
+          const firstEditOrDiag = convMsgs.find(
+            (m) =>
+              (m.issue_ids && m.issue_ids.length > 0) ||
+              m.blocks.some((b) => b.type === 'tool_use' && (b.tool_name === 'Edit' || b.tool_name === 'Bash'))
+          );
+          if (firstEditOrDiag) defaultExpand.add(firstEditOrDiag.ref);
+          else if (convMsgs[1]) defaultExpand.add(convMsgs[1].ref);
+          setExpandedRefs(defaultExpand);
+          setSelectedRef(firstEditOrDiag?.ref ?? convMsgs[0]?.ref ?? null);
+        }
+      } finally {
+        if (!cancelled) setLoadingTrial(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTrialId, mode, pinnedTarget, reloadTick]);
+
+  // Load active trial Code Changes lazily (non-blocking for fast Trace rendering)
+  useEffect(() => {
+    if (!activeTrialId) {
+      setChanges(null);
+      setLoadingChanges(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingChanges(true);
+    apiClient
+      .getTrialChanges(activeTrialId)
+      .then((res) => {
+        if (!cancelled) setChanges(res);
+      })
+      .catch(() => {
+        if (!cancelled) setChanges(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingChanges(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTrialId, mode, reloadTick]);
+
+  // URL Deep-Link State Sync
+  useEffect(() => {
+    const params = new URLSearchParams();
+    if (mode === 'mock' && liveAvailable) params.set('mock', '1');
+    if (activeDatasetId) params.set('ds', activeDatasetId);
+    if (viewMode === 'search') {
+      params.set('view', 'search');
+      if (searchQuery.trim()) params.set('q', searchQuery.trim());
+    } else if (viewMode === 'analytics') {
+      params.set('view', 'analytics');
+      if (analyticsSubTab !== 'pareto') params.set('sub', analyticsSubTab);
+    } else if (viewMode === 'compare' && compareContext) {
+      params.set('view', 'compare');
+      params.set('trialA', compareContext.trialIdA);
+      params.set('trialB', compareContext.trialIdB);
+    } else {
+      if (activeTrialId) params.set('trial', activeTrialId);
+      if (activeConvId && activeConvId !== 'main') params.set('conv', activeConvId);
+      if (selectedRef) params.set('at', selectedRef);
+      if (findQuery.trim()) params.set('hl', findQuery.trim());
+      if (activeTab !== 'trace') params.set('tab', activeTab);
+    }
+    const qs = params.toString();
+    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}`;
+    window.history.replaceState(null, '', nextUrl);
+  }, [
+    activeDatasetId,
+    activeTrialId,
+    activeConvId,
+    selectedRef,
+    findQuery,
+    searchQuery,
+    activeTab,
+    mode,
+    liveAvailable,
+    viewMode,
+    analyticsSubTab,
+    compareContext,
+  ]);
+
+  // Active conversation messages list (for j/k navigation)
+  const activeMessages = useMemo(() => {
+    if (!ir) return [] as Message[];
+    const conv = ir.conversations.find((c) => c.id === activeConvId) ?? ir.conversations[0];
+    return conv?.segments.flatMap((s) => s.messages) ?? [];
+  }, [ir, activeConvId]);
+
+  const jumpToMessageRef = useCallback(
+    (ref: string, convId?: string) => {
+      if (convId && convId !== activeConvId) {
+        setActiveConvId(convId);
+      }
+      setActiveTab('trace');
+      setExpandedRefs((prev) => {
+        const next = new Set(prev);
+        next.add(ref);
+        return next;
+      });
+      setSelectedRef(ref);
+      setJumpTargetRef(ref);
+      setTimeout(() => setJumpTargetRef(null), 950);
+    },
+    [activeConvId]
+  );
+
+  const toggleExpand = useCallback((ref: string) => {
+    setSelectedRef(ref);
+    setExpandedRefs((prev) => {
+      const next = new Set(prev);
+      if (next.has(ref)) next.delete(ref);
+      else next.add(ref);
+      return next;
+    });
+  }, []);
+
+  const switchTrialDelta = useCallback(
+    (delta: number) => {
+      const order = filteredTrialIds.length > 0 ? filteredTrialIds : trials.map((x) => x.id);
+      if (order.length <= 1 || !activeTrialId) return;
+      const idx = order.indexOf(activeTrialId);
+      if (idx === -1) return;
+      const nextIdx = (idx + delta + order.length) % order.length;
+      setActiveTrialId(order[nextIdx]);
+    },
+    [filteredTrialIds, trials, activeTrialId]
+  );
+
+  // Global Keyboard Navigation: j/k, Enter, Esc, ←/→, ⌘F, ⌘J
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      const isEditing = tag === 'input' || tag === 'textarea' || tag === 'select';
+
+      // ⌘K / Ctrl+K -> Cross-Trajectory Full-Text Search
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setViewMode('search');
+        setSearchFocusTick((n) => n + 1);
+        return;
+      }
+
+      // ⌘F / Ctrl+F
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        if (viewMode !== 'workspace') return;
+        e.preventDefault();
+        setActiveTab('trace');
+        setFindOpen(true);
+        return;
+      }
+
+      // ⌘J / Ctrl+J
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        setRawModalOverride(null);
+        setRawModalOpen((o) => !o);
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (shortcutsOpen) {
+          setShortcutsOpen(false);
+          return;
+        }
+        if (rawModalOpen) {
+          setRawModalOpen(false);
+          return;
+        }
+        if (datasetModalOpen) {
+          setDatasetModalOpen(false);
+          return;
+        }
+        if (findOpen) {
+          setFindOpen(false);
+          return;
+        }
+        if (selectedRef) {
+          setExpandedRefs((prev) => {
+            const next = new Set(prev);
+            next.delete(selectedRef);
+            return next;
+          });
+        }
+        return;
+      }
+
+      if (isEditing || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((o) => !o);
+        return;
+      }
+
+      if (viewMode !== 'workspace') return;
+
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        switchTrialDelta(-1);
+        return;
+      }
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        switchTrialDelta(1);
+        return;
+      }
+
+      if (activeTab === 'trace' && activeMessages.length > 0) {
+        if (e.key === 'j' || e.key === 'k') {
+          e.preventDefault();
+          const curIdx = selectedRef
+            ? activeMessages.findIndex((m) => m.ref === selectedRef)
+            : -1;
+          const nextIdx =
+            e.key === 'j'
+              ? Math.min(activeMessages.length - 1, curIdx + 1)
+              : Math.max(0, curIdx <= 0 ? 0 : curIdx - 1);
+          const target = activeMessages[nextIdx];
+          if (target) {
+            setSelectedRef(target.ref);
+            setExpandedRefs((prev) => {
+              const next = new Set(prev);
+              next.add(target.ref);
+              return next;
+            });
+          }
+          return;
+        }
+
+        if (e.key === 'Enter' && selectedRef) {
+          e.preventDefault();
+          toggleExpand(selectedRef);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeMessages,
+    activeTab,
+    datasetModalOpen,
+    findOpen,
+    rawModalOpen,
+    selectedRef,
+    shortcutsOpen,
+    switchTrialDelta,
+    toggleExpand,
+    viewMode,
+  ]);
+
+  const handleOpenTrialInWorkspace = useCallback(
+    async (trialId: string, datasetId?: string) => {
+      setActiveTrialId(trialId);
+      setActiveTab('trace');
+      setViewMode('workspace');
+      if (datasetId && datasetId !== activeDatasetId) {
+        setActiveDatasetId(datasetId);
+        return;
+      }
+      // If the trial belongs to a different dataset, sync activeDatasetId gracefully
+      if (!trials.some((tr) => tr.id === trialId)) {
+        try {
+          const trialIr = await apiClient.getTrialIR(trialId);
+          if (trialIr.summary.dataset_id && trialIr.summary.dataset_id !== activeDatasetId) {
+            setActiveDatasetId(trialIr.summary.dataset_id);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [trials, activeDatasetId]
+  );
+
+  const handleOpenSearchHit = useCallback(
+    (hit: SearchHit, query: string) => {
+      pendingJumpRef.current = {
+        trialId: hit.trial_id,
+        convId: hit.conv_id,
+        msgRef: hit.msg_ref,
+      };
+
+      const cleanedQuery = query.trim().replace(/^"+|"+$/g, '');
+      if (cleanedQuery) {
+        setFindQuery(cleanedQuery);
+        setFindOpen(true);
+      } else {
+        setFindQuery('');
+        setFindOpen(false);
+      }
+
+      setViewMode('workspace');
+      setActiveTab('trace');
+
+      if (hit.dataset_id && hit.dataset_id !== activeDatasetId) {
+        setActiveDatasetId(hit.dataset_id);
+      }
+      setActiveTrialId(hit.trial_id);
+
+      // If this trial's IR is already loaded, apply the jump immediately
+      if (ir && ir.summary.id === hit.trial_id) {
+        const mainConv = ir.conversations.find((c) => c.is_main) ?? ir.conversations[0];
+        const targetConv =
+          (hit.conv_id && ir.conversations.find((c) => c.id === hit.conv_id)) || mainConv;
+        if (targetConv) setActiveConvId(targetConv.id);
+        if (hit.msg_ref) {
+          setExpandedRefs((prev) => {
+            const next = new Set(prev);
+            next.add(hit.msg_ref);
+            return next;
+          });
+          setSelectedRef(hit.msg_ref);
+          setJumpTargetRef(hit.msg_ref);
+          setTimeout(() => setJumpTargetRef(null), 950);
+        }
+        pendingJumpRef.current = null;
+      }
+    },
+    [activeDatasetId, ir]
+  );
+
+  const handleOpenSearchPreset = useCallback((preset: SearchPreset) => {
+    setSearchPreset({ ...preset, id: Date.now() });
+    setSearchQuery(preset.query ?? '');
+    setViewMode('search');
+    setSearchFocusTick((n) => n + 1);
+  }, []);
+
+  const handleOpenComparePair = useCallback(
+    (pair: ABTaskPair, labelA: string, labelB: string) => {
+      setCompareContext({
+        trialIdA: pair.trial_a.id,
+        trialIdB: pair.trial_b.id,
+        labelA,
+        labelB,
+        pair,
+      });
+      setViewMode('compare');
+    },
+    []
+  );
+
+  const handleOpenRawForTrial = useCallback(async (trialId: string, seq?: number) => {
+    setRawFocusSeq(seq ?? null);
+    try {
+      const r = await apiClient.getTrialRaw(trialId);
+      setRawModalOverride(r);
+      setRawModalOpen(true);
+    } catch {
+      setRawModalOverride(null);
+      setRawModalOpen(true);
+    }
+  }, []);
+
+  const handleToggleMode = async () => {
+    const next: DataMode = mode === 'live' ? 'mock' : 'live';
+    apiClient.setMode(next);
+    setMode(next);
+    setAbGroupA({});
+    setAbGroupB({});
+    try {
+      await refreshDatasets(null);
+    } catch {
+      // Fallback back to mock if live API unreachable
+      apiClient.setMode('mock');
+      setMode('mock');
+      await refreshDatasets(null);
+    }
+  };
+
+  const handleReloadDataset = useCallback(
+    async (targetId?: string | null) => {
+      const dsId = targetId ?? activeDatasetId;
+      if (!dsId) return;
+      setReloadingDatasetId(dsId);
+      try {
+        const updated = await apiClient.reloadDataset(dsId);
+        await refreshDatasets(activeDatasetId ?? updated.id);
+        setReloadTick((n) => n + 1);
+      } finally {
+        setReloadingDatasetId(null);
+      }
+    },
+    [activeDatasetId, refreshDatasets]
+  );
+
+  const handleTogglePin = (msg: Message) => {
+    setPinnedTarget((cur) => {
+      if (cur && cur.conv_id === msg.conv_id && cur.msg_idx === msg.msg_idx) {
+        return null;
+      }
+      return { conv_id: msg.conv_id, msg_idx: msg.msg_idx };
+    });
+  };
+
+  const trialIndex = useMemo(() => {
+    const order = filteredTrialIds.length > 0 ? filteredTrialIds : trials.map((x) => x.id);
+    if (!activeTrialId) return { pos: 0, total: order.length };
+    return { pos: order.indexOf(activeTrialId) + 1, total: order.length };
+  }, [filteredTrialIds, trials, activeTrialId]);
+
+  return (
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--pt-bg)] text-[var(--pt-text)]">
+      {/* Top Navigation Bar */}
+      <TopBar
+        activeDataset={activeDataset}
+        datasetsCount={datasets.length}
+        mode={mode}
+        liveAvailable={liveAvailable}
+        dark={dark}
+        sidebarOpen={sidebarOpen}
+        viewMode={viewMode}
+        onChangeViewMode={(next) => {
+          setViewMode(next);
+          if (next === 'search') {
+            setSearchFocusTick((n) => n + 1);
+          }
+        }}
+        onToggleSidebar={() => setSidebarOpen((o) => !o)}
+        onOpenDatasets={() => setDatasetModalOpen(true)}
+        reloadingDataset={Boolean(activeDatasetId && reloadingDatasetId === activeDatasetId)}
+        onReloadDataset={() => {
+          void handleReloadDataset(activeDatasetId);
+        }}
+        onToggleMode={() => void handleToggleMode()}
+        onToggleDark={() => setDark((d) => !d)}
+        onCopyLink={() => {
+          navigator.clipboard?.writeText(window.location.href).catch(() => {});
+        }}
+        onOpenRawModal={() => {
+          setRawModalOverride(null);
+          setRawFocusSeq(null);
+          setRawModalOpen(true);
+        }}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+      />
+
+      {/* Main Content Area: Workspace | Search | Analytics | Side-by-Side Compare */}
+      {viewMode === 'compare' && compareContext ? (
+        <CompareView
+          trialIdA={compareContext.trialIdA}
+          trialIdB={compareContext.trialIdB}
+          labelA={compareContext.labelA}
+          labelB={compareContext.labelB}
+          pair={compareContext.pair}
+          mode={mode}
+          reloadToken={reloadTick}
+          onBackToAB={() => {
+            setAnalyticsSubTab('ab');
+            setViewMode('analytics');
+          }}
+          onOpenSingleTrial={(tid) => void handleOpenTrialInWorkspace(tid)}
+          onOpenRawForTrial={(tid, seq) => void handleOpenRawForTrial(tid, seq)}
+        />
+      ) : viewMode === 'search' ? (
+        <SearchView
+          datasets={datasets}
+          activeDatasetId={activeDatasetId}
+          mode={mode}
+          reloadToken={reloadTick}
+          initialQuery={searchQuery}
+          initialPreset={searchPreset}
+          focusTick={searchFocusTick}
+          onQueryChange={setSearchQuery}
+          onOpenHit={handleOpenSearchHit}
+          onOpenTrial={(tid, dsId) => void handleOpenTrialInWorkspace(tid, dsId)}
+        />
+      ) : viewMode === 'analytics' ? (
+        <AnalyticsView
+          datasets={datasets}
+          activeDatasetId={activeDatasetId}
+          mode={mode}
+          reloadToken={reloadTick}
+          subTab={analyticsSubTab}
+          onSubTabChange={setAnalyticsSubTab}
+          groupA={abGroupA}
+          groupB={abGroupB}
+          onGroupAChange={setAbGroupA}
+          onGroupBChange={setAbGroupB}
+          onOpenTrial={(tid) => void handleOpenTrialInWorkspace(tid)}
+          onOpenCompare={handleOpenComparePair}
+          onOpenSearchPreset={handleOpenSearchPreset}
+        />
+      ) : (
+        <div className="flex-1 flex min-h-0 overflow-hidden">
+        {sidebarOpen && (
+          <LeftSidebar
+            trials={trials}
+            tree={tree}
+            activeTrialId={activeTrialId}
+            width={sidebarWidth}
+            onWidthChange={setSidebarWidth}
+            onSelectTrial={(id) => setActiveTrialId(id)}
+            onFilteredTrialsChange={setFilteredTrialIds}
+          />
+        )}
+
+        {/* Center Main Content */}
+        <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden blueprint-grid">
+          {!ir ? (
+            <div className="flex-1 flex items-center justify-center p-6">
+              <div className="surface-card p-8 max-w-md text-center space-y-4">
+                <div className="w-12 h-12 rounded-xl bg-blue-600/12 text-blue-600 dark:text-blue-400 mx-auto flex items-center justify-center">
+                  <Database className="w-6 h-6" />
+                </div>
+                <div className="space-y-1">
+                  <h2 className="m-0 text-[16px] font-bold text-[var(--pt-text)]">
+                    {loadingTrial ? t('loading') : 'PrismTraj'}
+                  </h2>
+                  <p className="m-0 text-[12.5px] text-[var(--pt-text-muted)]">
+                    {t('emptyDatasetHint')}
+                  </p>
+                </div>
+                <div className="flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDatasetModalOpen(true)}
+                    className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[12px] font-semibold transition cursor-pointer"
+                  >
+                    {t('manageDatasets')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      apiClient.resetMockDemo();
+                      setMode('mock');
+                      await refreshDatasets(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-500/40 bg-amber-500/12 text-amber-800 dark:text-amber-200 text-[12px] font-semibold transition cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    {t('loadDemoData')}
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Trial Header Strip + Primary Tabs */}
+              <div
+                className={`px-4 bg-[var(--pt-surface)] border-b border-[var(--pt-border)] shrink-0 ${
+                  activeTab === 'changes' ? 'py-1.5' : 'py-2.5 space-y-2'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    {/* Prev / Next Trial Quick Buttons */}
+                    <div className="inline-flex items-center rounded-md border border-[var(--pt-border)] bg-[var(--pt-surface-2)]">
+                      <button
+                        type="button"
+                        onClick={() => switchTrialDelta(-1)}
+                        title="Previous Trial (←)"
+                        className="p-1 text-[var(--pt-text-muted)] hover:text-[var(--pt-text)] cursor-pointer"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                      </button>
+                      <span className="px-1.5 font-mono text-[10.5px] text-[var(--pt-text-muted)] tabular-nums border-x border-[var(--pt-border)]">
+                        {trialIndex.pos}/{trialIndex.total}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => switchTrialDelta(1)}
+                        title="Next Trial (→)"
+                        className="p-1 text-[var(--pt-text-muted)] hover:text-[var(--pt-text)] cursor-pointer"
+                      >
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <h1 className="m-0 text-[13.5px] font-bold text-[var(--pt-text)] truncate">
+                      {ir.summary.name}
+                    </h1>
+
+                    {(() => {
+                      const st = getStatusClasses(ir.summary.display_status);
+                      return (
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold uppercase ${st.bg} ${st.text} ${st.border}`}
+                        >
+                          <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} />
+                          {ir.summary.display_status}
+                        </span>
+                      );
+                    })()}
+
+                    {activeTab !== 'changes' &&
+                      Object.entries(ir.summary.axes ?? {}).map(([k, v]) => (
+                        <span
+                          key={k}
+                          className="hidden lg:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--pt-surface-2)] border border-[var(--pt-border)] font-mono text-[10.5px] text-[var(--pt-text-secondary)]"
+                        >
+                          <span className="text-[var(--pt-text-muted)]">{k}:</span>
+                          <span>{v}</span>
+                        </span>
+                      ))}
+                  </div>
+
+                  {/* Primary Tabs: Trace | Changes | Timeline | Raw */}
+                  <div className="inline-flex rounded-lg border border-[var(--pt-border)] bg-[var(--pt-surface-2)] p-0.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('trace')}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+                        activeTab === 'trace'
+                          ? 'bg-blue-600 text-white shadow-xs'
+                          : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
+                      }`}
+                    >
+                      <MessageSquareText className="w-3.5 h-3.5" />
+                      {t('tabTrace')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('changes')}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+                        activeTab === 'changes'
+                          ? 'bg-blue-600 text-white shadow-xs'
+                          : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
+                      }`}
+                    >
+                      <FileDiff className="w-3.5 h-3.5" />
+                      {t('tabChanges')}
+                      {changes && changes.mutated_files > 0 && (
+                        <span
+                          className={`px-1.5 py-0 rounded-full font-mono text-[10px] tabular-nums ${
+                            activeTab === 'changes'
+                              ? 'bg-white/20 text-white'
+                              : 'bg-blue-500/12 text-blue-700 dark:text-blue-300'
+                          }`}
+                        >
+                          {changes.mutated_files}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('timeline')}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+                        activeTab === 'timeline'
+                          ? 'bg-blue-600 text-white shadow-xs'
+                          : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
+                      }`}
+                    >
+                      <Clock className="w-3.5 h-3.5" />
+                      {t('tabTimeline')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('raw')}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+                        activeTab === 'raw'
+                          ? 'bg-blue-600 text-white shadow-xs'
+                          : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
+                      }`}
+                    >
+                      <Braces className="w-3.5 h-3.5" />
+                      {t('tabRaw')}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Compact KPI Metric Strip (hidden on Changes tab to maximize code viewport) */}
+                {activeTab !== 'changes' && (
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums text-[var(--pt-text-muted)]">
+                    <span>
+                      {t('turns')}: <strong className="text-[var(--pt-text)]">{ir.summary.metrics.turns}</strong>
+                    </span>
+                    <span>
+                      In/Out:{' '}
+                      <strong className="text-[var(--pt-text)]">
+                        {formatTokens(ir.summary.metrics.input_tokens)} / {formatTokens(ir.summary.metrics.output_tokens)}
+                      </strong>
+                    </span>
+                    <span>
+                      {t('cacheHit')}:{' '}
+                      <strong className="text-emerald-600 dark:text-emerald-400">
+                        {formatPct(ir.summary.metrics.cache_hit_rate)}
+                      </strong>
+                    </span>
+                    <span>
+                      {t('wallClock')}: <strong className="text-[var(--pt-text)]">{formatDuration(ir.summary.metrics.wall_ms)}</strong>
+                    </span>
+                    <span>
+                      {t('avgTtft')}: <strong className="text-[var(--pt-text)]">{formatDuration(ir.summary.metrics.avg_ttft_ms)}</strong>
+                    </span>
+                    <span>
+                      {t('tps')}: <strong className="text-[var(--pt-text)]">{ir.summary.metrics.tps.toFixed(1)}</strong>
+                    </span>
+                    <span>
+                      {t('cost')}:{' '}
+                      <strong className="text-[var(--pt-text)]">
+                        {formatCost(ir.summary.metrics.cost_native, ir.summary.metrics.currency)}
+                      </strong>
+                    </span>
+                    {ir.summary.metrics.total_cold_start_ms > 0 && (
+                      <span className="text-cyan-600 dark:text-cyan-400">
+                        {t('coldStart')}: <strong>{formatDuration(ir.summary.metrics.total_cold_start_ms)}</strong>
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Active Tab Body + Right Summary Panel */}
+              <div className="flex-1 flex min-h-0 overflow-hidden">
+                <div className="flex-1 min-w-0 min-h-0 overflow-hidden">
+                  {activeTab === 'trace' && (
+                    <TraceView
+                      ir={ir}
+                      activeConvId={activeConvId}
+                      onSelectConv={(convId, jumpRef) => {
+                        setActiveConvId(convId);
+                        if (jumpRef) jumpToMessageRef(jumpRef, convId);
+                      }}
+                      expandedRefs={expandedRefs}
+                      selectedRef={selectedRef}
+                      jumpTargetRef={jumpTargetRef}
+                      pinnedTarget={pinnedTarget}
+                      findOpen={findOpen}
+                      findQuery={findQuery}
+                      onFindOpenChange={setFindOpen}
+                      onFindQueryChange={setFindQuery}
+                      onToggleExpand={toggleExpand}
+                      onExpandAll={() => setExpandedRefs(new Set(activeMessages.map((m) => m.ref)))}
+                      onCollapseAll={() => setExpandedRefs(new Set())}
+                      onTogglePin={handleTogglePin}
+                      onClearPin={() => setPinnedTarget(null)}
+                      onOpenRaw={(seq) => {
+                        setRawModalOverride(null);
+                        setRawFocusSeq(seq ?? null);
+                        setRawModalOpen(true);
+                      }}
+                      onJumpToRef={jumpToMessageRef}
+                    />
+                  )}
+
+                  {activeTab === 'changes' && (
+                    <ChangesView
+                      changes={changes}
+                      loading={loadingChanges}
+                      focusPath={focusChangePath}
+                      onFocusPathHandled={() => setFocusChangePath(null)}
+                      onJumpToMsg={(ref, convId) => jumpToMessageRef(ref, convId)}
+                    />
+                  )}
+
+                  {activeTab === 'timeline' && (
+                    <TimelineView
+                      timeline={timeline}
+                      onJumpToMsg={(ref) => jumpToMessageRef(ref)}
+                      onExportPerfetto={() => {
+                        if (activeTrialId) {
+                          void apiClient.downloadPerfettoTrace(activeTrialId, timeline);
+                        }
+                      }}
+                    />
+                  )}
+
+                  {activeTab === 'raw' && (
+                    <RawJsonContent raw={raw} focusSeq={rawFocusSeq} />
+                  )}
+                </div>
+
+                {/* Right Summary Panel (auto-hidden on Changes tab so PR diff gets full width) */}
+                {activeTab !== 'changes' && (
+                  <div className="hidden lg:flex min-h-0">
+                    <RightSummaryPanel
+                      ir={ir}
+                      changes={changes}
+                      activeConvId={activeConvId}
+                      onJumpToMsg={(ref, convId) => jumpToMessageRef(ref, convId)}
+                      onSelectConv={(convId) => {
+                        setActiveConvId(convId);
+                        setActiveTab('trace');
+                      }}
+                      onOpenFileChange={(path) => {
+                        setFocusChangePath(path);
+                        setActiveTab('changes');
+                      }}
+                      onOpenChangesTab={() => setActiveTab('changes')}
+                    />
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </main>
+        </div>
+      )}
+
+      {/* Dataset Drawer / Manager Modal */}
+      <DatasetModal
+        open={datasetModalOpen}
+        datasets={datasets}
+        activeDatasetId={activeDatasetId}
+        onClose={() => setDatasetModalOpen(false)}
+        onSelectDataset={(id) => setActiveDatasetId(id)}
+        onOpenLocalPath={async (path, label) => {
+          const created = await apiClient.openLocalDataset(path, label);
+          setMode(apiClient.getMode());
+          await refreshDatasets(created.id);
+        }}
+        onUploadFile={async (file) => {
+          const created = await apiClient.uploadDataset(file);
+          setMode(apiClient.getMode());
+          await refreshDatasets(created.id);
+        }}
+        onReloadDataset={async (id) => {
+          await handleReloadDataset(id);
+        }}
+        reloadingDatasetId={reloadingDatasetId}
+        onDeleteDataset={async (id) => {
+          await apiClient.deleteDataset(id);
+          await refreshDatasets(id === activeDatasetId ? null : activeDatasetId);
+        }}
+        onLoadDemo={async () => {
+          apiClient.resetMockDemo();
+          setMode('mock');
+          await refreshDatasets(null);
+        }}
+      />
+
+      {/* Tri-Mode Raw JSON Modal (⌘J) */}
+      <RawJsonModal
+        open={rawModalOpen}
+        raw={rawModalOverride ?? raw}
+        focusSeq={rawFocusSeq}
+        onClose={() => {
+          setRawModalOpen(false);
+          setRawModalOverride(null);
+        }}
+      />
+
+      {/* Keyboard Shortcuts Modal */}
+      {shortcutsOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => setShortcutsOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-xl border border-[var(--pt-border-strong)] bg-[var(--pt-surface)] shadow-2xl overflow-hidden"
+          >
+            <div className="px-4 py-3 border-b border-[var(--pt-border)] bg-[var(--pt-surface-2)] flex items-center justify-between">
+              <span className="font-bold text-[13px] text-[var(--pt-text)]">{t('keyboardHelp')}</span>
+              <button
+                type="button"
+                onClick={() => setShortcutsOpen(false)}
+                className="p-1 text-[var(--pt-text-muted)] hover:text-[var(--pt-text)] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-2 text-[12px]">
+              {[
+                ['j / k', 'Next / Previous message & expand'],
+                ['Enter', 'Toggle expand selected message'],
+                ['← / →', 'Switch Previous / Next Trial (preserves Pin)'],
+                ['⌘K / Ctrl+K', t('shortcutSearch')],
+                ['⌘F / Ctrl+F', 'Cross-collapsed Find across all messages'],
+                ['⌘J / Ctrl+J', 'Toggle Tri-Mode Raw JSON Viewer'],
+                ['⌘ / Ctrl + Wheel', 'Zoom Multi-Lane Swimlane Timeline'],
+                ['Esc', 'Close Modal / Find Bar / Collapse row'],
+              ].map(([keys, desc]) => (
+                <div key={keys} className="flex items-center justify-between gap-4 py-1 border-b last:border-b-0 border-[var(--pt-border)]/60">
+                  <kbd className="px-2 py-0.5 rounded bg-[var(--pt-surface-2)] border border-[var(--pt-border-strong)] font-mono text-[11px] font-semibold text-[var(--pt-text)]">
+                    {keys}
+                  </kbd>
+                  <span className="text-[var(--pt-text-secondary)] text-right">{desc}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <I18nProvider>
+      <PrismTrajApp />
+    </I18nProvider>
+  );
+}

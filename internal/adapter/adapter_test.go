@@ -1,0 +1,393 @@
+package adapter
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/prismtraj/prismtraj/internal/ir"
+)
+
+func buildTestPrismBenchZip(t *testing.T) string {
+	t.Helper()
+	zipPath := filepath.Join(t.TempDir(), "job_test_01-export.zip")
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	zw := zip.NewWriter(f)
+
+	add := func(name string, content string) {
+		t.Helper()
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	add("schema.json", `{"schema_version":"prismbench.export.v1","job_id":"job_test_01","files":["schema.json","job.json","trials.jsonl"]}`)
+	add("job.json", `{"id":"job_test_01","name":"Cyber Ablation Test","status":"completed","created_at":"2026-12-09T10:00:00Z"}`)
+	add("trials.jsonl", `{"id":"tr_01","job_id":"job_test_01","group_key":"model-a|claude-code","repeat_index":0,"status":"completed","axes":{"model":"gpt-4.1","harness":"claude-code","benchmark":"cve-demo"},"reward":{"passed":true,"score":1.0}}`+"\n")
+
+	// O(N) deduplicated llm_trace.jsonl covering:
+	// seq 1: initial turn (full system, tools=[Bash], messages=[user])
+	// seq 2: linear turn (system_ref_seq=1, tools_ref_seq=1, messages_prefix_ref={seq:1,count:1}, messages_delta=[assistant, tool_result])
+	// seq 3: toolset change (system_ref_seq=1, new tools=[Bash, Edit], messages_prefix_ref={seq:2,count:3}, messages_delta=[assistant, tool_result])
+	// seq 4: subagent branch (distinct system, full messages=[user], k==0)
+	// seq 5: compaction on main (system_ref_seq=1, tools_ref_seq=3, messages_prefix_ref={seq:3,count:1}, messages_delta=[compacted user])
+	llmLines := []map[string]any{
+		{
+			"seq": 1, "ts": "2026-12-09T10:00:01Z", "trial_id": "tr_01", "stream": "llm", "turn": 1,
+			"model": "gpt-4.1", "queued_ms": 120, "ttft_ms": 340, "duration_ms": 1200, "tps": 65.2,
+			"input_tokens": 2000, "output_tokens": 120, "cached_tokens": 0, "cache_write_tokens": 1800,
+			"cost_native": 0.004, "currency": "USD", "stop_reason": "tool_use", "status_code": 200,
+			"request": map[string]any{
+				"system": "You are a security agent.",
+				"tools": []any{
+					map[string]any{"name": "Bash", "description": "Run shell commands"},
+				},
+				"messages": []any{
+					map[string]any{"role": "user", "parts": []any{map[string]any{"type": "text", "text": "Fix the bug in app.py"}}},
+				},
+			},
+			"response": map[string]any{
+				"thinking": "Let me inspect app.py first.",
+				"text":     "Checking app.py",
+				"tool_calls": []any{
+					map[string]any{"id": "call_1", "name": "Bash", "arguments": `{"command":"cat app.py"}`},
+				},
+				"stop_reason": "tool_use",
+			},
+		},
+		{
+			"seq": 2, "ts": "2026-12-09T10:00:05Z", "trial_id": "tr_01", "stream": "llm", "turn": 2,
+			"model": "gpt-4.1", "queued_ms": 0, "ttft_ms": 210, "duration_ms": 900, "tps": 72.0,
+			"input_tokens": 2400, "output_tokens": 90, "cached_tokens": 1900,
+			"cost_native": 0.002, "currency": "USD", "stop_reason": "tool_use", "status_code": 200,
+			"request": map[string]any{
+				"system_ref_seq":      1,
+				"tools_ref_seq":       1,
+				"messages_prefix_ref": map[string]any{"seq": 1, "count": 1},
+				"messages_delta": []any{
+					map[string]any{"role": "assistant", "parts": []any{map[string]any{"type": "text", "text": "Checking app.py"}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"type": "tool_result", "tool_call_id": "call_1", "name": "Bash", "content": "print('bug')", "is_error": false}}},
+				},
+			},
+			"response": map[string]any{
+				"text": "Running tests",
+				"tool_calls": []any{
+					map[string]any{"id": "call_2", "name": "Bash", "arguments": `{"command":"pytest"}`},
+				},
+			},
+		},
+		{
+			"seq": 3, "ts": "2026-12-09T10:00:10Z", "trial_id": "tr_01", "stream": "llm", "turn": 3,
+			"model": "gpt-4.1", "ttft_ms": 480, "duration_ms": 1400,
+			"input_tokens": 3000, "output_tokens": 150, "cached_tokens": 600,
+			"cost_native": 0.005, "currency": "USD", "stop_reason": "tool_use", "status_code": 200,
+			"request": map[string]any{
+				"system_ref_seq": 1,
+				"tools": []any{
+					map[string]any{"name": "Bash", "description": "Run shell commands"},
+					map[string]any{"name": "Edit", "description": "Edit a file"},
+				},
+				"messages_prefix_ref": map[string]any{"seq": 2, "count": 3},
+				"messages_delta": []any{
+					map[string]any{"role": "assistant", "parts": []any{map[string]any{"type": "text", "text": "Running tests"}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"type": "tool_result", "tool_call_id": "call_2", "name": "Bash", "content": "AssertionError", "is_error": true}}},
+				},
+			},
+			"response": map[string]any{
+				"text": "Patching app.py",
+				"tool_calls": []any{
+					map[string]any{"id": "call_3", "name": "Edit", "arguments": `{"file_path":"app.py","old_string":"bug","new_string":"fixed"}`},
+				},
+			},
+		},
+		{
+			"seq": 4, "ts": "2026-12-09T10:00:12Z", "trial_id": "tr_01", "stream": "llm", "turn": 4,
+			"model": "gpt-4.1", "ttft_ms": 150, "duration_ms": 600,
+			"input_tokens": 800, "output_tokens": 60, "cached_tokens": 0,
+			"cost_native": 0.001, "currency": "USD", "stop_reason": "end_turn", "status_code": 200,
+			"request": map[string]any{
+				"system": "You are a specialized recon subagent.",
+				"tools_ref_seq": 1,
+				"messages": []any{
+					map[string]any{"role": "user", "parts": []any{map[string]any{"type": "text", "text": "Check dependencies"}}},
+				},
+			},
+			"response": map[string]any{
+				"text": "All dependencies OK",
+			},
+		},
+		{
+			"seq": 5, "ts": "2026-12-09T10:00:16Z", "trial_id": "tr_01", "stream": "llm", "turn": 5,
+			"model": "gpt-4.1", "ttft_ms": 300, "duration_ms": 800,
+			"input_tokens": 1400, "output_tokens": 80, "cached_tokens": 400,
+			"cost_native": 0.002, "currency": "USD", "stop_reason": "end_turn", "status_code": 200,
+			"request": map[string]any{
+				"system_ref_seq":      1,
+				"tools_ref_seq":       3,
+				"messages_prefix_ref": map[string]any{"seq": 3, "count": 1},
+				"messages_delta": []any{
+					map[string]any{"role": "user", "parts": []any{map[string]any{"type": "text", "text": "Compacted summary: fixed app.py and verified tests."}}},
+				},
+			},
+			"response": map[string]any{
+				"text": "Done! All tests pass.",
+			},
+		},
+	}
+
+	var llmBuf bytes.Buffer
+	for _, rec := range llmLines {
+		b, _ := json.Marshal(rec)
+		llmBuf.Write(b)
+		llmBuf.WriteByte('\n')
+	}
+	add("traces/tr_01/llm_trace.jsonl", llmBuf.String())
+
+	add("traces/tr_01/tool_trace.jsonl",
+		`{"seq":1,"ts":"2026-12-09T10:00:02Z","trial_id":"tr_01","stream":"tool","pod":"re","cmd":"pytest","duration_ms":850,"cold_start_ms":250,"exit_code":1,"stderr_preview":"AssertionError"}`+"\n")
+	add("traces/tr_01/net_trace.jsonl",
+		`{"seq":1,"ts":"2026-12-09T10:00:06Z","trial_id":"tr_01","stream":"net","method":"GET","url":"https://cve.mitre.org/x","domain":"cve.mitre.org","action":"content_guard_silenced","duration_ms":140}`+"\n")
+	add("traces/tr_01/reward.json", `{"passed":true,"score":1.0,"breakdown":{"unit":1.0}}`)
+
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return zipPath
+}
+
+func TestPrismBenchONPrefixDedupeAndDAG(t *testing.T) {
+	zipPath := buildTestPrismBenchZip(t)
+	bundle, err := LoadPath(zipPath, "", "")
+	if err != nil {
+		t.Fatalf("LoadPath zip failed: %v", err)
+	}
+	if bundle.Summary.Format != ir.FormatPrismBenchV1 {
+		t.Fatalf("expected format %q, got %q", ir.FormatPrismBenchV1, bundle.Summary.Format)
+	}
+	if len(bundle.Trials) != 1 {
+		t.Fatalf("expected 1 trial, got %d", len(bundle.Trials))
+	}
+
+	tr := bundle.Trials[0].IR
+	if tr.Summary.DisplayStatus != ir.StatusPassed {
+		t.Fatalf("expected passed, got %q", tr.Summary.DisplayStatus)
+	}
+	if len(tr.Conversations) != 2 {
+		t.Fatalf("expected 2 conversations (main + subagent), got %d", len(tr.Conversations))
+	}
+
+	mainConv := tr.Conversations[0]
+	if len(mainConv.Segments) != 3 {
+		t.Fatalf("expected 3 segments on main conv (initial, toolset_change, compaction), got %d", len(mainConv.Segments))
+	}
+	if mainConv.Segments[1].BoundaryKind != ir.BoundaryToolsetChange {
+		t.Fatalf("expected segment 1 toolset_change, got %q", mainConv.Segments[1].BoundaryKind)
+	}
+	if len(mainConv.Segments[1].ToolsAdded) != 1 || mainConv.Segments[1].ToolsAdded[0] != "Edit" {
+		t.Fatalf("expected ToolsAdded=[Edit], got %v", mainConv.Segments[1].ToolsAdded)
+	}
+	if mainConv.Segments[2].BoundaryKind != ir.BoundaryCompaction {
+		t.Fatalf("expected segment 2 compaction, got %q", mainConv.Segments[2].BoundaryKind)
+	}
+	if len(tr.Tools) != 2 {
+		t.Fatalf("expected 2 declared tools, got %d", len(tr.Tools))
+	}
+	if tr.NetSummary == nil || tr.NetSummary.Blocked != 1 {
+		t.Fatalf("expected 1 blocked net request, got %+v", tr.NetSummary)
+	}
+	if tr.Summary.Metrics.TotalColdStartMS != 250 {
+		t.Fatalf("expected 250ms cold start, got %d", tr.Summary.Metrics.TotalColdStartMS)
+	}
+}
+
+func TestClaudeCodeAdapterWithSubagent(t *testing.T) {
+	dir := t.TempDir()
+	mainPath := filepath.Join(dir, "sess-abc.jsonl")
+	subDir := filepath.Join(dir, "sess-abc", "subagents")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mainContent := `{"type":"user","uuid":"u1","sessionId":"sess-abc","timestamp":"2026-12-09T10:00:00Z","message":{"role":"user","content":"Inspect repo"}}
+{"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"sess-abc","timestamp":"2026-12-09T10:00:02Z","costUSD":0.01,"message":{"role":"assistant","model":"claude-sonnet-4","stop_reason":"tool_use","usage":{"input_tokens":500,"cache_read_input_tokens":1500,"output_tokens":80},"content":[{"type":"thinking","thinking":"Checking files","signature":"sig123"},{"type":"tool_use","id":"tu_1","name":"Bash","input":{"command":"ls -la"}}]}}
+{"type":"user","uuid":"u2","parentUuid":"a1","sessionId":"sess-abc","timestamp":"2026-12-09T10:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"README.md","is_error":false}]}}
+{"type":"summary","summary":"Context compacted after initial exploration"}
+{"type":"assistant","uuid":"a2","parentUuid":"u2","sessionId":"sess-abc","timestamp":"2026-12-09T10:00:05Z","message":{"role":"assistant","model":"claude-sonnet-4","stop_reason":"end_turn","content":[{"type":"text","text":"Repo looks clean."}]}}
+`
+	if err := os.WriteFile(mainPath, []byte(mainContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	subContent := `{"type":"user","uuid":"su1","sessionId":"sess-abc","isSidechain":true,"timestamp":"2026-12-09T10:00:02Z","message":{"role":"user","content":"Search docs"}}
+{"type":"assistant","uuid":"sa1","parentUuid":"su1","sessionId":"sess-abc","isSidechain":true,"timestamp":"2026-12-09T10:00:03Z","message":{"role":"assistant","content":[{"type":"text","text":"Found arch.md"}]}}
+`
+	if err := os.WriteFile(filepath.Join(subDir, "agent-1.jsonl"), []byte(subContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	bundle, err := LoadPath(mainPath, "", "")
+	if err != nil {
+		t.Fatalf("LoadPath claude-code failed: %v", err)
+	}
+	if bundle.Summary.Format != ir.FormatClaudeCode {
+		t.Fatalf("expected claude-code, got %q", bundle.Summary.Format)
+	}
+	tr := bundle.Trials[0].IR
+	if len(tr.Conversations) != 2 {
+		t.Fatalf("expected 2 conversations (main + subagent), got %d", len(tr.Conversations))
+	}
+	if len(tr.Conversations[0].Segments) != 2 {
+		t.Fatalf("expected 2 segments due to summary compaction, got %d", len(tr.Conversations[0].Segments))
+	}
+	// Check semantic reclassification of tool_result user message -> role "tool"
+	if tr.Conversations[0].Segments[0].Messages[2].Role != "tool" {
+		t.Fatalf("expected tool_result message role='tool', got %q", tr.Conversations[0].Segments[0].Messages[2].Role)
+	}
+}
+
+func TestCodexCLIAdapter(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "rollout-001.jsonl")
+	content := `{"timestamp":"2026-12-09T11:00:00Z","type":"session_meta","payload":{"id":"codex-sess-1","model":"gpt-5.2-codex","instructions":"Follow AGENTS.md"}}
+{"timestamp":"2026-12-09T11:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Patch main.go"}]}}
+{"timestamp":"2026-12-09T11:00:02Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"c1","name":"apply_patch","input":"*** Begin Patch\n*** End Patch"}}
+{"timestamp":"2026-12-09T11:00:03Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":"Success"}}
+{"timestamp":"2026-12-09T11:00:04Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1200,"cached_input_tokens":800,"output_tokens":100,"reasoning_output_tokens":40}}}}
+`
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := LoadPath(p, "", "")
+	if err != nil {
+		t.Fatalf("LoadPath codex failed: %v", err)
+	}
+	if bundle.Summary.Format != ir.FormatCodexCLI {
+		t.Fatalf("expected codex-cli, got %q", bundle.Summary.Format)
+	}
+	tr := bundle.Trials[0].IR
+	if tr.Summary.Metrics.ToolCalls != 1 || tr.Summary.Metrics.CachedTokens != 800 {
+		t.Fatalf("unexpected codex metrics: %+v", tr.Summary.Metrics)
+	}
+}
+
+func TestATIFAndGenericAdapters(t *testing.T) {
+	dir := t.TempDir()
+	atifPath := filepath.Join(dir, "trajectory.json")
+	atif := `{"schema_version":"ATIF-v1.2","session_id":"harbor-1","model":"gpt-4.1","steps":[{"step_id":1,"timestamp":"2026-12-09T12:00:00Z","source":"user","message":"Solve task"},{"step_id":2,"timestamp":"2026-12-09T12:00:02Z","source":"agent","message":"Done","metrics":{"prompt_tokens":500,"completion_tokens":50,"cost_usd":0.001,"duration_ms":1100}}],"final_metrics":{"passed":true,"score":1.0}}`
+	if err := os.WriteFile(atifPath, []byte(atif), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b1, err := LoadPath(atifPath, "", "")
+	if err != nil {
+		t.Fatalf("ATIF failed: %v", err)
+	}
+	if b1.Summary.Format != ir.FormatATIFV1 || b1.Trials[0].IR.Summary.DisplayStatus != ir.StatusPassed {
+		t.Fatalf("unexpected ATIF result: fmt=%q status=%q", b1.Summary.Format, b1.Trials[0].IR.Summary.DisplayStatus)
+	}
+
+	genPath := filepath.Join(dir, "chat.jsonl")
+	gen := `{"task_id":"sample_1","score":1,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}]}` + "\n"
+	if err := os.WriteFile(genPath, []byte(gen), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b2, err := LoadPath(genPath, "", "")
+	if err != nil {
+		t.Fatalf("generic failed: %v", err)
+	}
+	if b2.Summary.Format != ir.FormatGenericJSONL || len(b2.Trials) != 1 {
+		t.Fatalf("unexpected generic result: %+v", b2.Summary)
+	}
+}
+
+func TestPrismBenchLocalRunsRoot(t *testing.T) {
+	runsRoot := t.TempDir()
+	jobDir := filepath.Join(runsRoot, "job_local_01")
+	trialDir := filepath.Join(jobDir, "trials", "tr_local_01")
+	if err := os.MkdirAll(filepath.Join(trialDir, "logs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{"lock_digest":"abc123","experiment_name":"Local Run Exp","axes_order":["model","harness"],"trials":[{"trial_id":"tr_local_01","group_key":"m1|h1","repeat_index":0,"axes":{"model":"gpt-4.1","harness":"codex-cli","benchmark":"task_a"}}]}`
+	if err := os.WriteFile(filepath.Join(jobDir, "manifest.lock.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	llm := `{"seq":1,"ts":"2026-12-09T10:00:00Z","trial_id":"tr_local_01","stream":"llm","turn":1,"model":"gpt-4.1","ttft_ms":180,"duration_ms":700,"input_tokens":1000,"output_tokens":50,"request_preview":{"last_user_preview":"Solve task_a"},"response_preview":{"text":"Solved!"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(trialDir, "logs", "llm_trace.jsonl"), []byte(llm), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(trialDir, "reward.json"), []byte(`{"passed":true,"score":1.0}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	bundle, err := LoadPath(runsRoot, "", "")
+	if err != nil {
+		t.Fatalf("LoadPath runsRoot failed: %v", err)
+	}
+	if bundle.Summary.Format != ir.FormatPrismBenchV1 || bundle.Summary.JobCount != 1 || bundle.Summary.TrialCount != 1 {
+		t.Fatalf("unexpected runsRoot summary: %+v", bundle.Summary)
+	}
+	if bundle.Trials[0].IR.Summary.DisplayStatus != ir.StatusPassed || bundle.Trials[0].IR.Summary.TaskID != "task_a" {
+		t.Fatalf("unexpected local trial: %+v", bundle.Trials[0].IR.Summary)
+	}
+}
+
+func TestToolDurationInferenceDedupeAndObservedWallTime(t *testing.T) {
+	// 1. Observed Wall time parser (Codex exec_command & JSON duration_ms)
+	if ms, ok := extractObservedToolResultDurationMS("Chunk ID: abc\nWall time: 0.4250 seconds\nProcess exited with code 0"); !ok || ms != 425 {
+		t.Fatalf("expected observed 425ms from Codex wall time, got ms=%d ok=%v", ms, ok)
+	}
+	if ms, ok := extractObservedToolResultDurationMS(`{"ok":true,"duration_ms":180}`); !ok || ms != 180 {
+		t.Fatalf("expected observed 180ms from JSON duration_ms, got ms=%d ok=%v", ms, ok)
+	}
+
+	// 2. Concurrent subagent LLM must be subtracted from main conversation gap (no double counting!)
+	dir := t.TempDir()
+	tracePath := filepath.Join(dir, "llm_trace.jsonl")
+	lines := []string{
+		// Main turn 1: 10:00:00 -> 10:00:01 (calls control_decision)
+		`{"seq":1,"ts":"2026-12-09T10:00:00Z","trial_id":"tr_sub","stream":"llm","turn":1,"model":"m","duration_ms":1000,"request":{"system":"main_sys","messages":[{"role":"user","parts":[{"type":"text","text":"start"}]}]},"response":{"tool_calls":[{"id":"c1","name":"control_decision","arguments":"{}"}]}}`,
+		// Subagent turn 1: 10:00:02 -> 10:00:22 (20s LLM inside main's wait!)
+		`{"seq":2,"ts":"2026-12-09T10:00:02Z","trial_id":"tr_sub","stream":"llm","turn":2,"model":"m","duration_ms":20000,"request":{"system":"sub_sys","messages":[{"role":"user","parts":[{"type":"text","text":"subtask"}]}]},"response":{"text":"sub done"}}`,
+		// Main turn 2: 10:00:23 -> 10:00:24 (total gap = 22s, subagent LLM = 20s -> net estimated gap = 2s!)
+		`{"seq":3,"ts":"2026-12-09T10:00:23Z","trial_id":"tr_sub","stream":"llm","turn":3,"model":"m","duration_ms":1000,"request":{"system_ref_seq":1,"messages_prefix_ref":{"seq":1,"count":1},"messages_delta":[{"role":"user","parts":[{"type":"tool_result","tool_call_id":"c1","content":"subagent finished"}]}]},"response":{"tool_calls":[{"id":"c2","name":"Read","arguments":"{}"},{"id":"c3","name":"Bash","arguments":"{}"}]}}`,
+		// Main turn 3: 10:00:26 -> 10:00:27 (gap = 2s after mixed Read+Bash -> must NOT split into ToolStats!)
+		`{"seq":4,"ts":"2026-12-09T10:00:26Z","trial_id":"tr_sub","stream":"llm","turn":4,"model":"m","duration_ms":1000,"request":{"system_ref_seq":1,"messages_prefix_ref":{"seq":3,"count":2},"messages_delta":[{"role":"user","parts":[{"type":"tool_result","tool_call_id":"c2","content":"ok"},{"type":"tool_result","tool_call_id":"c3","content":"ok"}]}]},"response":{"text":"all done"}}`,
+	}
+	if err := os.WriteFile(tracePath, []byte(joinLines(lines)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := LoadPath(tracePath, "", "")
+	if err != nil {
+		t.Fatalf("LoadPath failed: %v", err)
+	}
+	tr := bundle.Trials[0].IR
+	statsByName := map[string]ir.ToolActivityStat{}
+	for _, st := range tr.ToolStats {
+		statsByName[st.Name] = st
+	}
+	cd := statsByName["control_decision"]
+	if cd.TotalMS != 2000 || !cd.IsEstimated {
+		t.Fatalf("expected control_decision net estimated 2000ms (22s - 20s subagent), got %+v", cd)
+	}
+	// Mixed Read + Bash must NOT be arbitrarily divided in ToolStats
+	if statsByName["Read"].TotalMS != 0 || statsByName["Bash"].TotalMS != 0 {
+		t.Fatalf("expected mixed Read+Bash not split into per-tool totals, got Read=%+v Bash=%+v", statsByName["Read"], statsByName["Bash"])
+	}
+}
+
+func joinLines(ss []string) string {
+	var b bytes.Buffer
+	for _, s := range ss {
+		b.WriteString(s)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}

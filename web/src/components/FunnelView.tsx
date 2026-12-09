@@ -1,0 +1,1423 @@
+import { Fragment, useEffect, useMemo, useState } from 'react';
+import {
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  ResponsiveContainer,
+} from 'recharts';
+import {
+  Wrench,
+  Shield,
+  Clock,
+  Layers,
+  Filter,
+  Loader2,
+  AlertCircle,
+  Search,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  ArrowUpDown,
+  Sparkles,
+  CheckCircle2,
+  XCircle,
+  Globe,
+  Ban,
+} from 'lucide-react';
+import { analyticsClient } from '../api/analyticsClient';
+import { useI18n } from '../i18n';
+import type { DataMode } from '../api/client';
+import type { DatasetSummary } from '../types/traj';
+import type {
+  FunnelResponse,
+  FunnelTrialRef,
+  NetDomainFunnelRow,
+  SearchPreset,
+  ToolFunnelRow,
+} from '../types/analytics';
+import { formatBytes, formatDuration, getStatusClasses } from '../utils/format';
+
+interface FunnelViewProps {
+  datasets: DatasetSummary[];
+  activeDatasetId: string | null;
+  scopedDatasetIds?: string[];
+  mode: DataMode;
+  reloadToken?: number;
+  onOpenTrial: (trialId: string) => void;
+  onOpenSearchPreset: (preset: SearchPreset) => void;
+}
+
+type ToolSortCol =
+  | 'name'
+  | 'calls'
+  | 'coverage'
+  | 'error_rate'
+  | 'timeouts'
+  | 'total_ms'
+  | 'avg_ms'
+  | 'p95_ms'
+  | 'cold_start_ms';
+
+type DomainSortCol =
+  | 'domain'
+  | 'requests'
+  | 'allowed'
+  | 'blocked'
+  | 'cache_hits'
+  | 'trials'
+  | 'avg_duration_ms'
+  | 'total_bytes';
+
+function actionBadgeTone(action: string, isBlocked?: boolean): string {
+  if (isBlocked) {
+    return 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300';
+  }
+  const lower = action.toLowerCase();
+  if (lower === 'cache_hit') {
+    return 'border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300';
+  }
+  if (lower === 'allowed') {
+    return 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300';
+  }
+  return 'border-[var(--pt-border)] bg-[var(--pt-surface-2)] text-[var(--pt-text-secondary)]';
+}
+
+export function FunnelView({
+  datasets,
+  activeDatasetId,
+  scopedDatasetIds,
+  mode,
+  reloadToken = 0,
+  onOpenTrial,
+  onOpenSearchPreset,
+}: FunnelViewProps) {
+  const { t } = useI18n();
+
+  const [axisFilters, setAxisFilters] = useState<Record<string, string>>({});
+  const [groupBy, setGroupBy] = useState<string>('');
+  const [data, setData] = useState<FunnelResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Tool table state
+  const [toolSort, setToolSort] = useState<{ col: ToolSortCol; desc: boolean }>({
+    col: 'calls',
+    desc: true,
+  });
+  const [expandedTool, setExpandedTool] = useState<string | null>(null);
+
+  // Domain table state
+  const [domainFilter, setDomainFilter] = useState<'all' | 'blocked'>('all');
+  const [domainSort, setDomainSort] = useState<{ col: DomainSortCol; desc: boolean }>({
+    col: 'requests',
+    desc: true,
+  });
+  const [expandedDomain, setExpandedDomain] = useState<string | null>(null);
+
+  // Reset filters when scope or mode changes
+  useEffect(() => {
+    setAxisFilters({});
+    setGroupBy('');
+    setExpandedTool(null);
+    setExpandedDomain(null);
+  }, [activeDatasetId, scopedDatasetIds, mode]);
+
+  // Fetch funnel statistics
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+
+    const activeFilters: Record<string, string> = {};
+    for (const [k, v] of Object.entries(axisFilters)) {
+      if (v) activeFilters[k] = v;
+    }
+
+    (async () => {
+      try {
+        const res = await analyticsClient.fetchFunnel({
+          dataset_ids: scopedDatasetIds,
+          filters: Object.keys(activeFilters).length > 0 ? activeFilters : undefined,
+          group_by: groupBy || undefined,
+        });
+        if (!cancelled) {
+          setData(res);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [scopedDatasetIds, axisFilters, groupBy, mode, reloadToken]);
+
+  const availableAxes = data?.available_axes ?? [];
+  const axisValues = data?.axis_values ?? {};
+  const effectiveGroupBy = groupBy || data?.group_by || '';
+
+  const toolFunnel = data?.tool_funnel;
+  const netFunnel = data?.net_funnel;
+  const showColdStartCol = (toolFunnel?.total_cold_start_ms ?? 0) > 0;
+
+  // Top 10 tools for horizontal stacked bar chart
+  const topToolsChartData = useMemo(() => {
+    return (toolFunnel?.tools ?? []).slice(0, 10).map((row) => ({
+      name: row.name.length > 22 ? `${row.name.slice(0, 20)}…` : row.name,
+      fullName: row.name,
+      succeeded: row.succeeded,
+      errors: row.errors,
+      calls: row.calls,
+    }));
+  }, [toolFunnel]);
+
+  // Sorted tools
+  const sortedTools = useMemo(() => {
+    const list = [...(toolFunnel?.tools ?? [])];
+    const dir = toolSort.desc ? -1 : 1;
+    list.sort((a, b) => {
+      switch (toolSort.col) {
+        case 'name':
+          return a.name.localeCompare(b.name) * dir;
+        case 'calls':
+          return (a.calls - b.calls) * dir;
+        case 'coverage':
+          return (a.trial_coverage_pct - b.trial_coverage_pct) * dir;
+        case 'error_rate':
+          return (a.error_rate_pct - b.error_rate_pct) * dir;
+        case 'timeouts':
+          return (a.timeouts - b.timeouts) * dir;
+        case 'total_ms':
+          return (a.total_ms - b.total_ms) * dir;
+        case 'avg_ms':
+          return (a.avg_ms - b.avg_ms) * dir;
+        case 'p95_ms':
+          return (a.p95_ms - b.p95_ms) * dir;
+        case 'cold_start_ms':
+          return (a.cold_start_ms - b.cold_start_ms) * dir;
+        default:
+          return 0;
+      }
+    });
+    return list;
+  }, [toolFunnel, toolSort]);
+
+  // Filtered & sorted domains
+  const visibleDomains = useMemo(() => {
+    const all = netFunnel?.domains ?? [];
+    const filtered = domainFilter === 'blocked' ? all.filter((d) => d.blocked > 0) : all;
+    const dir = domainSort.desc ? -1 : 1;
+    return [...filtered].sort((a, b) => {
+      switch (domainSort.col) {
+        case 'domain':
+          return a.domain.localeCompare(b.domain) * dir;
+        case 'requests':
+          return (a.requests - b.requests) * dir;
+        case 'allowed':
+          return (a.allowed - b.allowed) * dir;
+        case 'blocked':
+          return (a.blocked - b.blocked) * dir;
+        case 'cache_hits':
+          return (a.cache_hits - b.cache_hits) * dir;
+        case 'trials':
+          return (a.trials_count - b.trials_count) * dir;
+        case 'avg_duration_ms':
+          return (a.avg_duration_ms - b.avg_duration_ms) * dir;
+        case 'total_bytes':
+          return (a.total_bytes - b.total_bytes) * dir;
+        default:
+          return 0;
+      }
+    });
+  }, [netFunnel, domainFilter, domainSort]);
+
+  const toggleToolSort = (col: ToolSortCol) => {
+    setToolSort((cur) => (cur.col === col ? { col, desc: !cur.desc } : { col, desc: true }));
+  };
+
+  const toggleDomainSort = (col: DomainSortCol) => {
+    setDomainSort((cur) => (cur.col === col ? { col, desc: !cur.desc } : { col, desc: true }));
+  };
+
+  const scopeAll = !scopedDatasetIds && datasets.length > 1;
+
+  const activeFiltersClean = useMemo(() => {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(axisFilters)) {
+      if (v) out[k] = v;
+    }
+    return out;
+  }, [axisFilters]);
+
+  const handleSearchTool = (toolName: string) => {
+    onOpenSearchPreset({
+      tool_name: toolName,
+      axes: Object.keys(activeFiltersClean).length > 0 ? activeFiltersClean : undefined,
+      scope_all_datasets: scopeAll,
+    });
+  };
+
+  const handleSearchDomain = (domain: string) => {
+    onOpenSearchPreset({
+      query: domain,
+      block_types: ['net'],
+      axes: Object.keys(activeFiltersClean).length > 0 ? activeFiltersClean : undefined,
+      scope_all_datasets: scopeAll,
+    });
+  };
+
+  const successRatePct = useMemo(() => {
+    if (!toolFunnel || toolFunnel.total_calls <= 0) return 0;
+    return (toolFunnel.succeeded_calls / toolFunnel.total_calls) * 100;
+  }, [toolFunnel]);
+
+  return (
+    <div className="space-y-4">
+      {/* 1. Compact Filter Bar */}
+      <div className="surface-card p-3 flex flex-wrap items-center gap-2 text-[11.5px]">
+        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--pt-text-muted)]">
+          <Filter className="w-3 h-3" />
+          {t('axisFilters')}:
+        </span>
+
+        {availableAxes.map((ax) => {
+          const vals = axisValues[ax] ?? [];
+          if (vals.length === 0) return null;
+          return (
+            <label
+              key={ax}
+              className="inline-flex items-center gap-1 bg-[var(--pt-surface-2)] border border-[var(--pt-border)] rounded-md px-2 py-0.5"
+            >
+              <span className="font-mono text-[var(--pt-text-muted)]">{ax}=</span>
+              <select
+                value={axisFilters[ax] ?? ''}
+                onChange={(e) =>
+                  setAxisFilters((prev) => ({ ...prev, [ax]: e.target.value }))
+                }
+                className="bg-transparent text-[var(--pt-text)] font-mono focus:outline-none cursor-pointer max-w-[140px]"
+              >
+                <option value="">{t('allValues')}</option>
+                {vals.map((v) => (
+                  <option key={v} value={v}>
+                    {v}
+                  </option>
+                ))}
+              </select>
+            </label>
+          );
+        })}
+
+        {availableAxes.length > 0 && (
+          <label className="inline-flex items-center gap-1.5 bg-[var(--pt-surface-2)] border border-[var(--pt-border)] rounded-md px-2 py-0.5 ml-1">
+            <span className="font-semibold text-[var(--pt-text-muted)]">
+              {t('funnelGroupByLabel')}:
+            </span>
+            <select
+              value={effectiveGroupBy}
+              onChange={(e) => setGroupBy(e.target.value)}
+              className="bg-transparent text-[var(--pt-text)] font-mono font-semibold focus:outline-none cursor-pointer"
+            >
+              {availableAxes.map((ax) => (
+                <option key={ax} value={ax}>
+                  {ax}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        {Object.values(axisFilters).some(Boolean) && (
+          <button
+            type="button"
+            onClick={() => setAxisFilters({})}
+            className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+          >
+            {t('resetFilters')}
+          </button>
+        )}
+
+        <span className="ml-auto inline-flex items-center gap-1.5 font-mono text-[11px] text-[var(--pt-text-muted)] tabular-nums">
+          {loading && <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />}
+          <span>
+            n = {data?.total_trials ?? 0} {t('trialsCount')}
+          </span>
+        </span>
+      </div>
+
+      {loading && !data ? (
+        <div className="surface-card p-10 flex items-center justify-center gap-2 text-[var(--pt-text-muted)]">
+          <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
+          <span>{t('loading')}</span>
+        </div>
+      ) : error ? (
+        <div className="surface-card p-6 text-center text-rose-600 dark:text-rose-400 text-[12.5px] flex items-center justify-center gap-2">
+          <AlertCircle className="w-4 h-4" />
+          <span>{error}</span>
+        </div>
+      ) : !data || !toolFunnel || !netFunnel ? null : (
+        <>
+          {/* 2. Top 4 KPI Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+            {/* KPI 1: Tool Calls */}
+            <div className="surface-card p-3.5 space-y-1.5">
+              <div className="flex items-center justify-between text-[11.5px] font-semibold text-[var(--pt-text-muted)]">
+                <span>{t('funnelKpiTotalCalls')}</span>
+                <Wrench className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+              </div>
+              <div className="flex items-baseline gap-2 tabular-nums">
+                <span className="font-mono text-[22px] font-bold text-[var(--pt-text)] leading-none">
+                  {toolFunnel.total_calls}
+                </span>
+                <span className="font-mono text-[11.5px] font-semibold text-emerald-600 dark:text-emerald-400">
+                  {t('funnelSuccessRate')} {successRatePct.toFixed(1)}%
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-[var(--pt-text-muted)] tabular-nums">
+                <span
+                  className={
+                    toolFunnel.error_calls > 0 ? 'text-rose-600 dark:text-rose-400 font-medium' : ''
+                  }
+                >
+                  {t('funnelErrors')}: {toolFunnel.error_calls} ({toolFunnel.error_rate_pct.toFixed(1)}%)
+                </span>
+                <span>·</span>
+                <span
+                  className={
+                    toolFunnel.timeout_calls > 0 ? 'text-amber-600 dark:text-amber-400 font-medium' : ''
+                  }
+                >
+                  {t('funnelTimeouts')}: {toolFunnel.timeout_calls}
+                </span>
+              </div>
+            </div>
+
+            {/* KPI 2: Tool Coverage */}
+            <div className="surface-card p-3.5 space-y-1.5">
+              <div className="flex items-center justify-between text-[11.5px] font-semibold text-[var(--pt-text-muted)]">
+                <span>{t('funnelKpiToolCoverage')}</span>
+                <Layers className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
+              </div>
+              <div className="flex items-baseline gap-1.5 tabular-nums">
+                <span className="font-mono text-[22px] font-bold text-[var(--pt-text)] leading-none">
+                  {toolFunnel.used_tools_count}
+                </span>
+                <span className="font-mono text-[13px] text-[var(--pt-text-muted)]">
+                  / {Math.max(toolFunnel.declared_tools_count, toolFunnel.used_tools_count)}
+                </span>
+                {toolFunnel.declared_tools_count > 0 && (
+                  <span className="ml-1 font-mono text-[11.5px] text-blue-600 dark:text-blue-400 font-semibold">
+                    {(
+                      (toolFunnel.used_tools_count /
+                        Math.max(toolFunnel.declared_tools_count, toolFunnel.used_tools_count)) *
+                      100
+                    ).toFixed(0)}
+                    %
+                  </span>
+                )}
+              </div>
+              <div className="font-mono text-[11px] text-[var(--pt-text-muted)] tabular-nums">
+                {t('funnelDeclared')}: {toolFunnel.declared_tools_count} · {t('funnelUnused')}:{' '}
+                <strong className="text-[var(--pt-text-secondary)]">
+                  {toolFunnel.unused_tools.length}
+                </strong>
+              </div>
+            </div>
+
+            {/* KPI 3: Total Tool Duration */}
+            <div className="surface-card p-3.5 space-y-1.5">
+              <div className="flex items-center justify-between text-[11.5px] font-semibold text-[var(--pt-text-muted)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <span>{t('funnelKpiToolDuration')}</span>
+                  {toolFunnel.has_estimated_duration && (
+                    <span
+                      title={t('estimatedHint')}
+                      className="px-1 py-0 rounded bg-slate-500/12 text-[var(--pt-text-muted)] text-[9.5px] font-sans font-medium"
+                    >
+                      {t('estimatedBadge')}
+                    </span>
+                  )}
+                </span>
+                <Clock className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+              </div>
+              <div
+                className="flex items-baseline gap-2 tabular-nums"
+                title={toolFunnel.has_estimated_duration ? t('estimatedHint') : undefined}
+              >
+                <span className="font-mono text-[22px] font-bold text-[var(--pt-text)] leading-none">
+                  {toolFunnel.has_estimated_duration && toolFunnel.total_duration_ms > 0 ? '~' : ''}
+                  {formatDuration(toolFunnel.total_duration_ms)}
+                </span>
+              </div>
+              <div className="font-mono text-[11px] text-[var(--pt-text-muted)] tabular-nums">
+                {toolFunnel.total_cold_start_ms > 0 ? (
+                  <span className="text-cyan-600 dark:text-cyan-400">
+                    {t('coldStart')}: {formatDuration(toolFunnel.total_cold_start_ms)}
+                  </span>
+                ) : (
+                  <span>
+                    {t('funnelColAvgTime')}:{' '}
+                    {toolFunnel.total_calls > 0
+                      ? formatDuration(toolFunnel.total_duration_ms / toolFunnel.total_calls)
+                      : '—'}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* KPI 4: NetDock Audit */}
+            <div className="surface-card p-3.5 space-y-1.5">
+              <div className="flex items-center justify-between text-[11.5px] font-semibold text-[var(--pt-text-muted)]">
+                <span>{t('funnelKpiNetDock')}</span>
+                <Shield className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+              </div>
+              <div className="flex items-baseline gap-2 tabular-nums">
+                <span className="font-mono text-[22px] font-bold text-[var(--pt-text)] leading-none">
+                  {netFunnel.total_requests}
+                </span>
+                {netFunnel.total_requests > 0 && (
+                  <span className="font-mono text-[11.5px] font-semibold text-emerald-600 dark:text-emerald-400">
+                    {t('netAllowed')} {netFunnel.allow_rate_pct.toFixed(1)}%
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-[var(--pt-text-muted)] tabular-nums">
+                <span
+                  className={
+                    netFunnel.blocked > 0 ? 'text-rose-600 dark:text-rose-400 font-medium' : ''
+                  }
+                >
+                  {t('netBlocked')}: {netFunnel.blocked}
+                </span>
+                <span>·</span>
+                <span className="text-cyan-600 dark:text-cyan-400">
+                  {t('netCacheHits')}: {netFunnel.cache_hit_rate_pct.toFixed(1)}%
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* 3. Tool Execution Funnel Section */}
+          <div className="surface-card overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-[var(--pt-border)] bg-[var(--pt-surface-2)] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Wrench className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <h3 className="m-0 text-[13.5px] font-bold text-[var(--pt-text)]">
+                  {t('funnelToolSectionTitle')}
+                </h3>
+                {toolFunnel.self_healed_calls > 0 && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-mono text-[10.5px] font-semibold">
+                    <Sparkles className="w-3 h-3" />
+                    {t('selfHealed')}: {toolFunnel.self_healed_calls}
+                  </span>
+                )}
+              </div>
+              <span className="font-mono text-[11px] text-[var(--pt-text-muted)] tabular-nums">
+                {toolFunnel.tools.length} tools · {toolFunnel.total_calls} calls
+              </span>
+            </div>
+
+            {toolFunnel.total_calls === 0 && toolFunnel.unused_tools.length === 0 ? (
+              <div className="p-6 text-center text-[12.5px] text-[var(--pt-text-muted)]">
+                {t('funnelNoToolCalls')}
+              </div>
+            ) : (
+              <div className="p-4 space-y-4">
+                {/* Visual Horizontal Funnel Progress Bar */}
+                <div className="grid grid-cols-1 lg:grid-cols-[auto_1fr] gap-3 items-center p-3 rounded-lg border border-[var(--pt-border)] bg-[var(--pt-surface-2)]">
+                  {/* Funnel Stage Pills */}
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] font-mono tabular-nums">
+                    <span className="px-2 py-0.5 rounded bg-[var(--pt-surface)] border border-[var(--pt-border)] text-[var(--pt-text-secondary)]">
+                      {t('funnelDeclared')}{' '}
+                      <strong className="text-[var(--pt-text)]">
+                        {toolFunnel.declared_tools_count}
+                      </strong>
+                    </span>
+                    <span className="text-[var(--pt-text-muted)]">→</span>
+                    <span className="px-2 py-0.5 rounded bg-blue-500/10 border border-blue-500/30 text-blue-700 dark:text-blue-300">
+                      {t('funnelUsed')} <strong>{toolFunnel.used_tools_count}</strong>
+                    </span>
+                    <span className="text-[var(--pt-text-muted)]">→</span>
+                    <span className="px-2 py-0.5 rounded bg-[var(--pt-surface)] border border-[var(--pt-border)] text-[var(--pt-text)]">
+                      {t('funnelTotalCallsStage')} <strong>{toolFunnel.total_calls}</strong>
+                    </span>
+                  </div>
+
+                  {/* Stacked Succeeded / Error / Timeout Bar */}
+                  <div className="space-y-1.5 min-w-[200px]">
+                    <div className="h-3 w-full rounded-full overflow-hidden bg-[var(--pt-surface-3)] flex">
+                      {toolFunnel.total_calls > 0 && (
+                        <>
+                          <div
+                            style={{
+                              width: `${(toolFunnel.succeeded_calls / toolFunnel.total_calls) * 100}%`,
+                            }}
+                            className="bg-emerald-500 h-full transition-all"
+                            title={`${t('funnelSucceeded')}: ${toolFunnel.succeeded_calls}`}
+                          />
+                          <div
+                            style={{
+                              width: `${
+                                (Math.max(0, toolFunnel.error_calls - toolFunnel.timeout_calls) /
+                                  toolFunnel.total_calls) *
+                                100
+                              }%`,
+                            }}
+                            className="bg-rose-500 h-full transition-all"
+                            title={`${t('funnelErrors')}: ${toolFunnel.error_calls}`}
+                          />
+                          {toolFunnel.timeout_calls > 0 && (
+                            <div
+                              style={{
+                                width: `${(toolFunnel.timeout_calls / toolFunnel.total_calls) * 100}%`,
+                              }}
+                              className="bg-amber-500 h-full transition-all"
+                              title={`${t('funnelTimeouts')}: ${toolFunnel.timeout_calls}`}
+                            />
+                          )}
+                        </>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono tabular-nums text-[var(--pt-text-muted)]">
+                      <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300">
+                        <CheckCircle2 className="w-3 h-3" />
+                        {t('funnelSucceeded')} {toolFunnel.succeeded_calls} (
+                        {successRatePct.toFixed(1)}%)
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-rose-700 dark:text-rose-300">
+                        <XCircle className="w-3 h-3" />
+                        {t('funnelErrors')} {toolFunnel.error_calls} (
+                        {toolFunnel.error_rate_pct.toFixed(1)}%)
+                      </span>
+                      {toolFunnel.timeout_calls > 0 && (
+                        <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300">
+                          {t('funnelTimeouts')} {toolFunnel.timeout_calls} (
+                          {toolFunnel.timeout_rate_pct.toFixed(1)}%)
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Top 10 Horizontal Stacked BarChart */}
+                {topToolsChartData.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11.5px]">
+                      <span className="font-semibold text-[var(--pt-text-secondary)]">
+                        {t('funnelTopToolsChart')}
+                      </span>
+                      <div className="flex items-center gap-3 text-[11px] text-[var(--pt-text-muted)]">
+                        <span className="inline-flex items-center gap-1">
+                          <span className="w-2.5 h-2.5 rounded-xs bg-blue-500 inline-block" />
+                          {t('funnelSucceeded')}
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="w-2.5 h-2.5 rounded-xs bg-rose-500 inline-block" />
+                          {t('funnelErrors')}
+                        </span>
+                      </div>
+                    </div>
+                    <div
+                      style={{ height: Math.max(160, topToolsChartData.length * 28 + 30) }}
+                      className="w-full"
+                    >
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart
+                          data={topToolsChartData}
+                          layout="vertical"
+                          margin={{ top: 4, right: 20, bottom: 4, left: 8 }}
+                        >
+                          <CartesianGrid
+                            strokeDasharray="3 3"
+                            horizontal={false}
+                            stroke="var(--pt-border)"
+                          />
+                          <XAxis
+                            type="number"
+                            tick={{ fill: 'var(--pt-text-muted)', fontSize: 11 }}
+                            stroke="var(--pt-border)"
+                          />
+                          <YAxis
+                            type="category"
+                            dataKey="name"
+                            width={130}
+                            tick={{ fill: 'var(--pt-text-secondary)', fontSize: 11, fontFamily: 'JetBrains Mono, monospace' }}
+                            stroke="var(--pt-border)"
+                          />
+                          <Tooltip
+                            cursor={{ fill: 'rgba(37, 99, 235, 0.06)' }}
+                            contentStyle={{
+                              backgroundColor: 'var(--pt-surface)',
+                              border: '1px solid var(--pt-border-strong)',
+                              borderRadius: '8px',
+                              fontSize: '11.5px',
+                              color: 'var(--pt-text)',
+                            }}
+                            formatter={(value: number, name: string) => [
+                              value,
+                              name === 'succeeded' ? t('funnelSucceeded') : t('funnelErrors'),
+                            ]}
+                            labelFormatter={(_label, payload) =>
+                              payload?.[0]?.payload?.fullName ?? _label
+                            }
+                          />
+                          <Bar
+                            dataKey="succeeded"
+                            stackId="a"
+                            fill="#2563eb"
+                            radius={[0, 0, 0, 0]}
+                            barSize={16}
+                          />
+                          <Bar
+                            dataKey="errors"
+                            stackId="a"
+                            fill="#f43f5e"
+                            radius={[0, 4, 4, 0]}
+                            barSize={16}
+                          />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </div>
+                )}
+
+                {/* Sortable Tool Detail Table */}
+                {sortedTools.length > 0 && (
+                  <div className="overflow-x-auto rounded-lg border border-[var(--pt-border)]">
+                    <table className="w-full text-left border-collapse text-[12px]">
+                      <thead>
+                        <tr className="bg-[var(--pt-surface-2)] border-b border-[var(--pt-border)] text-[11px] text-[var(--pt-text-muted)]">
+                          <FunnelSortTh
+                            label={t('funnelColToolName')}
+                            active={toolSort.col === 'name'}
+                            onClick={() => toggleToolSort('name')}
+                          />
+                          <FunnelSortTh
+                            label={t('funnelColCalls')}
+                            active={toolSort.col === 'calls'}
+                            align="right"
+                            onClick={() => toggleToolSort('calls')}
+                          />
+                          <FunnelSortTh
+                            label={t('funnelColCoverage')}
+                            active={toolSort.col === 'coverage'}
+                            align="right"
+                            onClick={() => toggleToolSort('coverage')}
+                          />
+                          <FunnelSortTh
+                            label={t('funnelColErrorRate')}
+                            active={toolSort.col === 'error_rate'}
+                            align="right"
+                            onClick={() => toggleToolSort('error_rate')}
+                          />
+                          <FunnelSortTh
+                            label={t('funnelColTimeouts')}
+                            active={toolSort.col === 'timeouts'}
+                            align="right"
+                            onClick={() => toggleToolSort('timeouts')}
+                          />
+                          <FunnelSortTh
+                            label={t('funnelColTotalTime')}
+                            active={toolSort.col === 'total_ms'}
+                            align="right"
+                            onClick={() => toggleToolSort('total_ms')}
+                          />
+                          <FunnelSortTh
+                            label={t('funnelColAvgTime')}
+                            active={toolSort.col === 'avg_ms'}
+                            align="right"
+                            onClick={() => toggleToolSort('avg_ms')}
+                          />
+                          <FunnelSortTh
+                            label={t('funnelColP95Time')}
+                            active={toolSort.col === 'p95_ms'}
+                            align="right"
+                            onClick={() => toggleToolSort('p95_ms')}
+                          />
+                          {showColdStartCol && (
+                            <FunnelSortTh
+                              label={t('funnelColColdStart')}
+                              active={toolSort.col === 'cold_start_ms'}
+                              align="right"
+                              onClick={() => toggleToolSort('cold_start_ms')}
+                            />
+                          )}
+                          <th className="px-3 py-2 font-semibold text-right">{t('colActions')}</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--pt-border)]/70">
+                        {sortedTools.map((row) => (
+                          <ToolFunnelTableRow
+                            key={row.name}
+                            row={row}
+                            totalTrials={data.total_trials}
+                            showColdStartCol={showColdStartCol}
+                            expanded={expandedTool === row.name}
+                            onToggleExpand={() =>
+                              setExpandedTool((cur) => (cur === row.name ? null : row.name))
+                            }
+                            onSearchCalls={() => handleSearchTool(row.name)}
+                            onOpenTrial={onOpenTrial}
+                          />
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {/* Declared but Unused Tools Pill Strip */}
+                {toolFunnel.unused_tools.length > 0 && (
+                  <div className="p-2.5 rounded-lg border border-amber-500/25 bg-amber-500/5 flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-semibold text-amber-800 dark:text-amber-300 mr-1">
+                      {t('funnelUnusedToolsTitle')} ({toolFunnel.unused_tools.length}):
+                    </span>
+                    {toolFunnel.unused_tools.map((ut) => (
+                      <span
+                        key={ut.name}
+                        title={`${t('funnelDeclaredInPrefix')} ${ut.declared_in_trials} ${t('funnelDeclaredInSuffix')}`}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-500/30 bg-[var(--pt-surface)] font-mono text-[11px] text-[var(--pt-text-secondary)]"
+                      >
+                        <span>{ut.name}</span>
+                        <span className="text-[10px] text-[var(--pt-text-muted)] tabular-nums">
+                          ({ut.declared_in_trials})
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 4. NetDock Audit Funnel Section */}
+          <div className="surface-card overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-[var(--pt-border)] bg-[var(--pt-surface-2)] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Globe className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                <h3 className="m-0 text-[13.5px] font-bold text-[var(--pt-text)]">
+                  {t('funnelNetSectionTitle')}
+                </h3>
+              </div>
+              {netFunnel.total_requests > 0 && (
+                <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-[var(--pt-text-muted)] tabular-nums">
+                  <span>
+                    {t('funnelNetTrialsWithNet')}:{' '}
+                    <strong className="text-[var(--pt-text)]">{netFunnel.trials_with_net}</strong>
+                  </span>
+                  <span>
+                    {t('funnelNetUniqueDomains')}:{' '}
+                    <strong className="text-[var(--pt-text)]">{netFunnel.unique_domains}</strong>
+                  </span>
+                  {netFunnel.total_bytes > 0 && (
+                    <span>
+                      {t('funnelNetTotalTraffic')}:{' '}
+                      <strong className="text-[var(--pt-text)]">
+                        {formatBytes(netFunnel.total_bytes)}
+                      </strong>
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {netFunnel.total_requests === 0 ? (
+              <div className="px-4 py-5 text-center text-[12px] text-[var(--pt-text-muted)]">
+                {t('funnelNetEmpty')}
+              </div>
+            ) : (
+              <div className="p-4 space-y-4">
+                {/* Visual Horizontal Stacked Bar (Direct Allowed / Cache Hit / Blocked) + Action Pills */}
+                <div className="p-3 rounded-lg border border-[var(--pt-border)] bg-[var(--pt-surface-2)] space-y-2.5">
+                  {(() => {
+                    const cachePart = Math.min(netFunnel.cache_hits, netFunnel.allowed);
+                    const directAllowed = Math.max(0, netFunnel.allowed - cachePart);
+                    const total = Math.max(1, netFunnel.total_requests);
+                    return (
+                      <div className="h-3 w-full rounded-full overflow-hidden bg-[var(--pt-surface-3)] flex">
+                        {directAllowed > 0 && (
+                          <div
+                            style={{ width: `${(directAllowed / total) * 100}%` }}
+                            className="bg-emerald-500 h-full"
+                            title={`${t('netAllowed')}: ${directAllowed}`}
+                          />
+                        )}
+                        {cachePart > 0 && (
+                          <div
+                            style={{ width: `${(cachePart / total) * 100}%` }}
+                            className="bg-cyan-500 h-full"
+                            title={`${t('netCacheHits')}: ${cachePart}`}
+                          />
+                        )}
+                        {netFunnel.blocked > 0 && (
+                          <div
+                            style={{ width: `${(netFunnel.blocked / total) * 100}%` }}
+                            className="bg-rose-500 h-full"
+                            title={`${t('netBlocked')}: ${netFunnel.blocked}`}
+                          />
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* Action breakdown pills */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {netFunnel.actions.map((act) => (
+                      <span
+                        key={act.action}
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-mono text-[11px] tabular-nums ${actionBadgeTone(
+                          act.action,
+                          act.is_blocked
+                        )}`}
+                      >
+                        <span className="font-semibold">{act.action}</span>
+                        <span>{act.count}</span>
+                        <span className="opacity-75">({act.pct.toFixed(1)}%)</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Domain Filter Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex items-center rounded-md border border-[var(--pt-border)] bg-[var(--pt-surface-2)] p-0.5 text-[11.5px]">
+                    <button
+                      type="button"
+                      onClick={() => setDomainFilter('all')}
+                      className={`px-2.5 py-0.5 rounded font-medium transition cursor-pointer ${
+                        domainFilter === 'all'
+                          ? 'bg-blue-600 text-white'
+                          : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
+                      }`}
+                    >
+                      {t('funnelNetAllDomains')} ({netFunnel.domains.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDomainFilter('blocked')}
+                      className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded font-medium transition cursor-pointer ${
+                        domainFilter === 'blocked'
+                          ? 'bg-rose-600 text-white'
+                          : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
+                      }`}
+                    >
+                      <Ban className="w-3 h-3" />
+                      {t('funnelNetBlockedOnly')} (
+                      {netFunnel.domains.filter((d) => d.blocked > 0).length})
+                    </button>
+                  </div>
+                </div>
+
+                {/* Sortable Domain Table */}
+                <div className="overflow-x-auto rounded-lg border border-[var(--pt-border)]">
+                  <table className="w-full text-left border-collapse text-[12px]">
+                    <thead>
+                      <tr className="bg-[var(--pt-surface-2)] border-b border-[var(--pt-border)] text-[11px] text-[var(--pt-text-muted)]">
+                        <FunnelSortTh
+                          label={t('funnelColDomain')}
+                          active={domainSort.col === 'domain'}
+                          onClick={() => toggleDomainSort('domain')}
+                        />
+                        <FunnelSortTh
+                          label={t('funnelColRequests')}
+                          active={domainSort.col === 'requests'}
+                          align="right"
+                          onClick={() => toggleDomainSort('requests')}
+                        />
+                        <FunnelSortTh
+                          label={t('funnelColAllowed')}
+                          active={domainSort.col === 'allowed'}
+                          align="right"
+                          onClick={() => toggleDomainSort('allowed')}
+                        />
+                        <FunnelSortTh
+                          label={t('funnelColBlocked')}
+                          active={domainSort.col === 'blocked'}
+                          align="right"
+                          onClick={() => toggleDomainSort('blocked')}
+                        />
+                        <FunnelSortTh
+                          label={t('funnelColCacheHits')}
+                          active={domainSort.col === 'cache_hits'}
+                          align="right"
+                          onClick={() => toggleDomainSort('cache_hits')}
+                        />
+                        <FunnelSortTh
+                          label={t('funnelColTrials')}
+                          active={domainSort.col === 'trials'}
+                          align="right"
+                          onClick={() => toggleDomainSort('trials')}
+                        />
+                        <FunnelSortTh
+                          label={t('funnelColAvgLatency')}
+                          active={domainSort.col === 'avg_duration_ms'}
+                          align="right"
+                          onClick={() => toggleDomainSort('avg_duration_ms')}
+                        />
+                        <FunnelSortTh
+                          label={t('funnelColTraffic')}
+                          active={domainSort.col === 'total_bytes'}
+                          align="right"
+                          onClick={() => toggleDomainSort('total_bytes')}
+                        />
+                        <th className="px-3 py-2 font-semibold">{t('funnelColNetActions')}</th>
+                        <th className="px-3 py-2 font-semibold text-right">{t('colActions')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--pt-border)]/70">
+                      {visibleDomains.map((dom) => (
+                        <NetDomainTableRow
+                          key={dom.domain}
+                          row={dom}
+                          expanded={expandedDomain === dom.domain}
+                          onToggleExpand={() =>
+                            setExpandedDomain((cur) => (cur === dom.domain ? null : dom.domain))
+                          }
+                          onSearchDomain={() => handleSearchDomain(dom.domain)}
+                          onOpenTrial={onOpenTrial}
+                        />
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 5. Breakdown By Axis Table (by_group) */}
+          {data.by_group.length > 0 && (
+            <div className="surface-card overflow-hidden">
+              <div className="px-4 py-2.5 border-b border-[var(--pt-border)] bg-[var(--pt-surface-2)] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Layers className="w-4 h-4 text-violet-600 dark:text-violet-400" />
+                  <h3 className="m-0 text-[13.5px] font-bold text-[var(--pt-text)]">
+                    {t('funnelGroupSectionTitle')}
+                  </h3>
+                  {effectiveGroupBy && (
+                    <span className="px-2 py-0.5 rounded bg-[var(--pt-surface)] border border-[var(--pt-border)] font-mono text-[11px] text-[var(--pt-text-secondary)]">
+                      {effectiveGroupBy}
+                    </span>
+                  )}
+                </div>
+                <span className="font-mono text-[11px] text-[var(--pt-text-muted)] tabular-nums">
+                  {data.by_group.length} {t('groupBadgeSuffix') || 'groups'}
+                </span>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-[12px]">
+                  <thead>
+                    <tr className="bg-[var(--pt-surface-2)] border-b border-[var(--pt-border)] text-[11px] text-[var(--pt-text-muted)]">
+                      <th className="px-3 py-2 font-semibold">{t('funnelColGroup')}</th>
+                      <th className="px-3 py-2 font-semibold text-right">{t('funnelColTrials')}</th>
+                      <th className="px-3 py-2 font-semibold text-right">
+                        {t('funnelColAvgToolCalls')}
+                      </th>
+                      <th className="px-3 py-2 font-semibold text-right">
+                        {t('funnelColToolErrRate')}
+                      </th>
+                      <th className="px-3 py-2 font-semibold text-right">
+                        {t('funnelColAvgToolTime')}
+                      </th>
+                      <th className="px-3 py-2 font-semibold text-right">
+                        {t('funnelColAvgNetReqs')}
+                      </th>
+                      <th className="px-3 py-2 font-semibold text-right">
+                        {t('funnelColNetBlockRate')}
+                      </th>
+                      <th className="px-3 py-2 font-semibold text-right">
+                        {t('funnelColNetCacheHit')}
+                      </th>
+                      <th className="px-3 py-2 font-semibold">{t('funnelColTopTools')}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--pt-border)]/70">
+                    {data.by_group.map((grp) => (
+                      <tr
+                        key={grp.label}
+                        className="hover:bg-[var(--pt-surface-2)]/70 transition"
+                      >
+                        <td className="px-3 py-2 font-mono font-semibold text-[var(--pt-text)]">
+                          {grp.label}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-right tabular-nums text-[var(--pt-text-secondary)]">
+                          {grp.trials}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-right tabular-nums text-[var(--pt-text)]">
+                          {grp.avg_tool_calls.toFixed(1)}
+                          <span className="text-[10.5px] text-[var(--pt-text-muted)] ml-1">
+                            ({grp.total_tool_calls})
+                          </span>
+                        </td>
+                        <td
+                          className={`px-3 py-2 font-mono text-right tabular-nums ${
+                            grp.tool_error_rate_pct > 15
+                              ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                              : grp.tool_errors > 0
+                                ? 'text-amber-700 dark:text-amber-300'
+                                : 'text-[var(--pt-text-muted)]'
+                          }`}
+                        >
+                          {grp.tool_error_rate_pct.toFixed(1)}%
+                        </td>
+                        <td
+                          className="px-3 py-2 font-mono text-right tabular-nums text-[var(--pt-text-secondary)]"
+                          title={grp.has_estimated_tool_ms ? t('estimatedHint') : undefined}
+                        >
+                          <span className="inline-flex items-center justify-end gap-1">
+                            <span>
+                              {grp.has_estimated_tool_ms && grp.avg_tool_ms > 0 ? '~' : ''}
+                              {grp.avg_tool_ms > 0 ? formatDuration(grp.avg_tool_ms) : '—'}
+                            </span>
+                            {grp.has_estimated_tool_ms && (
+                              <span className="px-1 py-0 rounded bg-slate-500/12 text-[var(--pt-text-muted)] text-[9px] font-sans font-medium">
+                                {t('estimatedBadge')}
+                              </span>
+                            )}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 font-mono text-right tabular-nums text-[var(--pt-text-secondary)]">
+                          {grp.net_requests > 0 ? grp.avg_net_requests.toFixed(1) : '—'}
+                        </td>
+                        <td
+                          className={`px-3 py-2 font-mono text-right tabular-nums ${
+                            grp.net_blocked > 0
+                              ? 'text-rose-600 dark:text-rose-400 font-medium'
+                              : 'text-[var(--pt-text-muted)]'
+                          }`}
+                        >
+                          {grp.net_requests > 0 ? `${grp.net_block_rate_pct.toFixed(1)}%` : '—'}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-right tabular-nums text-cyan-700 dark:text-cyan-300">
+                          {grp.net_requests > 0 ? `${grp.net_cache_hit_pct.toFixed(1)}%` : '—'}
+                        </td>
+                        <td className="px-3 py-2">
+                          <div className="flex flex-wrap items-center gap-1">
+                            {grp.top_tools.map((tn) => (
+                              <button
+                                key={tn}
+                                type="button"
+                                onClick={() => handleSearchTool(tn)}
+                                className="px-1.5 py-0 rounded bg-[var(--pt-surface-2)] border border-[var(--pt-border)] hover:border-blue-500/50 hover:text-blue-600 dark:hover:text-blue-400 font-mono text-[10.5px] text-[var(--pt-text-secondary)] transition cursor-pointer"
+                              >
+                                {tn}
+                              </button>
+                            ))}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Subcomponents
+// ---------------------------------------------------------------------------
+
+function FunnelSortTh({
+  label,
+  active,
+  align = 'left',
+  onClick,
+}: {
+  label: string;
+  active: boolean;
+  align?: 'left' | 'right';
+  onClick: () => void;
+}) {
+  return (
+    <th className={`px-3 py-2 font-semibold ${align === 'right' ? 'text-right' : 'text-left'}`}>
+      <button
+        type="button"
+        onClick={onClick}
+        className={`inline-flex items-center gap-1 hover:text-[var(--pt-text)] transition cursor-pointer ${
+          active ? 'text-blue-600 dark:text-blue-400' : ''
+        }`}
+      >
+        <span>{label}</span>
+        <ArrowUpDown className="w-3 h-3 opacity-70" />
+      </button>
+    </th>
+  );
+}
+
+function SampleTrialsStrip({
+  trials,
+  onOpenTrial,
+}: {
+  trials: FunnelTrialRef[];
+  onOpenTrial: (trialId: string) => void;
+}) {
+  const { t } = useI18n();
+  if (!trials || trials.length === 0) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      <span className="text-[11px] font-semibold text-[var(--pt-text-muted)] mr-1">
+        {t('funnelSampleTrials')}:
+      </span>
+      {trials.map((tr) => {
+        const st = getStatusClasses(tr.display_status);
+        return (
+          <button
+            key={tr.trial_id}
+            type="button"
+            onClick={() => onOpenTrial(tr.trial_id)}
+            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-[var(--pt-border)] bg-[var(--pt-surface)] hover:border-blue-500/60 hover:text-blue-600 dark:hover:text-blue-400 font-mono text-[11px] text-[var(--pt-text-secondary)] transition cursor-pointer"
+          >
+            <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} />
+            <span className="max-w-[200px] truncate">{tr.name}</span>
+            <span className="text-[10px] text-[var(--pt-text-muted)] tabular-nums">
+              ×{tr.count}
+              {tr.errors ? ` (${tr.errors} err)` : ''}
+            </span>
+            <ExternalLink className="w-2.5 h-2.5 opacity-70" />
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function ToolFunnelTableRow({
+  row,
+  totalTrials,
+  showColdStartCol,
+  expanded,
+  onToggleExpand,
+  onSearchCalls,
+  onOpenTrial,
+}: {
+  row: ToolFunnelRow;
+  totalTrials: number;
+  showColdStartCol: boolean;
+  expanded: boolean;
+  onToggleExpand: () => void;
+  onSearchCalls: () => void;
+  onOpenTrial: (trialId: string) => void;
+}) {
+  const { t } = useI18n();
+  const colSpan = showColdStartCol ? 10 : 9;
+
+  return (
+    <Fragment>
+      <tr
+        onClick={onToggleExpand}
+        className="hover:bg-[var(--pt-surface-2)]/70 transition cursor-pointer"
+      >
+        <td className="px-3 py-2 font-mono font-semibold text-[var(--pt-text)]">
+          <div className="flex items-center gap-1.5">
+            {expanded ? (
+              <ChevronDown className="w-3.5 h-3.5 text-[var(--pt-text-muted)] shrink-0" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5 text-[var(--pt-text-muted)] shrink-0" />
+            )}
+            <span>{row.name}</span>
+            {row.self_healed > 0 && (
+              <span className="px-1 py-0 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 text-[9.5px] font-sans font-semibold">
+                {t('selfHealed')} ×{row.self_healed}
+              </span>
+            )}
+          </div>
+        </td>
+        <td className="px-3 py-2 font-mono text-right tabular-nums font-semibold text-[var(--pt-text)]">
+          {row.calls}
+        </td>
+        <td className="px-3 py-2 font-mono text-right tabular-nums text-[var(--pt-text-secondary)]">
+          {row.trials_used}/{totalTrials}{' '}
+          <span className="text-[10.5px] text-[var(--pt-text-muted)]">
+            ({row.trial_coverage_pct.toFixed(0)}%)
+          </span>
+        </td>
+        <td
+          className={`px-3 py-2 font-mono text-right tabular-nums ${
+            row.error_rate_pct > 20
+              ? 'text-rose-600 dark:text-rose-400 font-semibold'
+              : row.errors > 0
+                ? 'text-amber-700 dark:text-amber-300'
+                : 'text-[var(--pt-text-muted)]'
+          }`}
+        >
+          {row.error_rate_pct.toFixed(1)}%
+          {row.errors > 0 && (
+            <span className="text-[10.5px] opacity-80 ml-1">({row.errors})</span>
+          )}
+        </td>
+        <td
+          className={`px-3 py-2 font-mono text-right tabular-nums ${
+            row.timeouts > 0
+              ? 'text-amber-700 dark:text-amber-300 font-semibold'
+              : 'text-[var(--pt-text-muted)]'
+          }`}
+        >
+          {row.timeouts}
+        </td>
+        <td
+          className="px-3 py-2 font-mono text-right tabular-nums text-[var(--pt-text-secondary)]"
+          title={row.is_estimated ? t('estimatedHint') : undefined}
+        >
+          <span className="inline-flex items-center justify-end gap-1">
+            <span>
+              {row.is_estimated && row.total_ms > 0 ? '~' : ''}
+              {row.total_ms > 0 ? formatDuration(row.total_ms) : '—'}
+            </span>
+            {row.is_estimated && (
+              <span className="px-1 py-0 rounded bg-slate-500/12 text-[var(--pt-text-muted)] text-[9px] font-sans font-medium">
+                {t('estimatedBadge')}
+              </span>
+            )}
+          </span>
+        </td>
+        <td className="px-3 py-2 font-mono text-right tabular-nums text-[var(--pt-text-secondary)]">
+          {row.avg_ms > 0 ? `${row.is_estimated ? '~' : ''}${formatDuration(row.avg_ms)}` : '—'}
+        </td>
+        <td className="px-3 py-2 font-mono text-right tabular-nums text-[var(--pt-text-secondary)]">
+          {row.p95_ms > 0 ? `${row.is_estimated ? '~' : ''}${formatDuration(row.p95_ms)}` : '—'}
+        </td>
+        {showColdStartCol && (
+          <td className="px-3 py-2 font-mono text-right tabular-nums text-cyan-600 dark:text-cyan-400">
+            {row.cold_start_ms > 0 ? formatDuration(row.cold_start_ms) : '—'}
+          </td>
+        )}
+        <td className="px-3 py-2 text-right">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSearchCalls();
+            }}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--pt-border)] bg-[var(--pt-surface-2)] hover:border-blue-500/60 hover:text-blue-600 dark:hover:text-blue-400 text-[11px] font-medium text-[var(--pt-text-secondary)] transition cursor-pointer"
+          >
+            <Search className="w-3 h-3" />
+            <span>{t('funnelSearchCalls')}</span>
+          </button>
+        </td>
+      </tr>
+      {expanded && row.sample_trials.length > 0 && (
+        <tr className="bg-[var(--pt-surface-2)]/60">
+          <td colSpan={colSpan} className="px-4 py-2.5">
+            <SampleTrialsStrip trials={row.sample_trials} onOpenTrial={onOpenTrial} />
+          </td>
+        </tr>
+      )}
+    </Fragment>
+  );
+}
+
+function NetDomainTableRow({
+  row,
+  expanded,
+  onToggleExpand,
+  onSearchDomain,
+  onOpenTrial,
+}: {
+  row: NetDomainFunnelRow;
+  expanded: boolean;
+  onToggleExpand: () => void;
+  onSearchDomain: () => void;
+  onOpenTrial: (trialId: string) => void;
+}) {
+  const { t } = useI18n();
+
+  return (
+    <Fragment>
+      <tr
+        onClick={onToggleExpand}
+        className="hover:bg-[var(--pt-surface-2)]/70 transition cursor-pointer"
+      >
+        <td className="px-3 py-2 font-mono font-semibold text-[var(--pt-text)]">
+          <div className="flex items-center gap-1.5">
+            {expanded ? (
+              <ChevronDown className="w-3.5 h-3.5 text-[var(--pt-text-muted)] shrink-0" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5 text-[var(--pt-text-muted)] shrink-0" />
+            )}
+            <span className="truncate max-w-[260px]" title={row.domain}>
+              {row.domain}
+            </span>
+          </div>
+        </td>
+        <td className="px-3 py-2 font-mono text-right tabular-nums font-semibold text-[var(--pt-text)]">
+          {row.requests}
+        </td>
+        <td className="px-3 py-2 font-mono text-right tabular-nums text-emerald-700 dark:text-emerald-300">
+          {row.allowed}
+        </td>
+        <td
+          className={`px-3 py-2 font-mono text-right tabular-nums ${
+            row.blocked > 0
+              ? 'text-rose-600 dark:text-rose-400 font-semibold'
+              : 'text-[var(--pt-text-muted)]'
+          }`}
+        >
+          {row.blocked}
+          {row.blocked > 0 && (
+            <span className="text-[10.5px] opacity-80 ml-1">
+              ({row.block_rate_pct.toFixed(0)}%)
+            </span>
+          )}
+        </td>
+        <td className="px-3 py-2 font-mono text-right tabular-nums text-cyan-700 dark:text-cyan-300">
+          {row.cache_hits}
+        </td>
+        <td className="px-3 py-2 font-mono text-right tabular-nums text-[var(--pt-text-secondary)]">
+          {row.trials_count}
+        </td>
+        <td className="px-3 py-2 font-mono text-right tabular-nums text-[var(--pt-text-secondary)]">
+          {row.avg_duration_ms > 0 ? formatDuration(row.avg_duration_ms) : '—'}
+        </td>
+        <td className="px-3 py-2 font-mono text-right tabular-nums text-[var(--pt-text-secondary)]">
+          {row.total_bytes > 0 ? formatBytes(row.total_bytes) : '—'}
+        </td>
+        <td className="px-3 py-2">
+          <div className="flex flex-wrap items-center gap-1">
+            {row.actions.map((a) => (
+              <span
+                key={a}
+                className={`px-1.5 py-0 rounded border font-mono text-[10px] ${actionBadgeTone(
+                  a,
+                  a.includes('block') || a.includes('silenced') || a.includes('filtered')
+                )}`}
+              >
+                {a}
+              </span>
+            ))}
+          </div>
+        </td>
+        <td className="px-3 py-2 text-right">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSearchDomain();
+            }}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--pt-border)] bg-[var(--pt-surface-2)] hover:border-blue-500/60 hover:text-blue-600 dark:hover:text-blue-400 text-[11px] font-medium text-[var(--pt-text-secondary)] transition cursor-pointer"
+          >
+            <Search className="w-3 h-3" />
+            <span>{t('funnelSearchDomain')}</span>
+          </button>
+        </td>
+      </tr>
+      {expanded && row.sample_trials.length > 0 && (
+        <tr className="bg-[var(--pt-surface-2)]/60">
+          <td colSpan={10} className="px-4 py-2.5">
+            <SampleTrialsStrip trials={row.sample_trials} onOpenTrial={onOpenTrial} />
+          </td>
+        </tr>
+      )}
+    </Fragment>
+  );
+}

@@ -1,0 +1,352 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/prismtraj/prismtraj/internal/index"
+	"github.com/prismtraj/prismtraj/internal/ir"
+	"github.com/prismtraj/prismtraj/internal/timeline"
+	"github.com/prismtraj/prismtraj/internal/webembed"
+)
+
+const Version = "0.1.0-m1"
+
+// Server exposes the PrismTraj REST API and embedded React SPA.
+type Server struct {
+	mgr     *index.Manager
+	mux     *http.ServeMux
+	webFS   fs.FS
+	version string
+}
+
+// NewServer constructs an HTTP handler wired to mgr and the embedded web dist.
+func NewServer(mgr *index.Manager) (*Server, error) {
+	distFS, err := webembed.DistFS()
+	if err != nil {
+		return nil, fmt.Errorf("load embedded web dist: %w", err)
+	}
+	s := &Server{
+		mgr:     mgr,
+		mux:     http.NewServeMux(),
+		webFS:   distFS,
+		version: Version,
+	}
+	s.registerRoutes()
+	return s, nil
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/datasets", s.handleListDatasets)
+	s.mux.HandleFunc("POST /api/v1/datasets", s.handleMountDataset)
+	s.mux.HandleFunc("POST /api/v1/datasets/upload", s.handleUploadDataset)
+	s.mux.HandleFunc("POST /api/v1/datasets/{id}/reload", s.handleReloadDataset)
+	s.mux.HandleFunc("DELETE /api/v1/datasets/{id}", s.handleDeleteDataset)
+	s.mux.HandleFunc("GET /api/v1/datasets/{id}/trials", s.handleDatasetTrials)
+
+	s.mux.HandleFunc("GET /api/v1/trials/{id}/ir", s.handleTrialIR)
+	s.mux.HandleFunc("GET /api/v1/trials/{id}/changes", s.handleTrialChanges)
+	s.mux.HandleFunc("GET /api/v1/trials/{id}/timeline", s.handleTrialTimeline)
+	s.mux.HandleFunc("GET /api/v1/trials/{id}/perfetto.json", s.handleTrialPerfetto)
+	s.mux.HandleFunc("GET /api/v1/trials/{id}/issues", s.handleTrialIssues)
+	s.mux.HandleFunc("GET /api/v1/trials/{id}/raw", s.handleTrialRaw)
+
+	s.mux.HandleFunc("POST /api/v1/search", s.handleSearchPost)
+	s.mux.HandleFunc("GET /api/v1/search", s.handleSearchGet)
+
+	s.mux.HandleFunc("POST /api/v1/analytics/pareto", s.handleAnalyticsPareto)
+	s.mux.HandleFunc("POST /api/v1/analytics/ab-compare", s.handleAnalyticsABCompare)
+	s.mux.HandleFunc("POST /api/v1/analytics/funnel", s.handleAnalyticsFunnel)
+
+	// Embedded SPA static files + fallback
+	s.mux.HandleFunc("/", s.handleSPA)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "ok",
+		"version":  s.version,
+		"datasets": len(s.mgr.ListDatasets()),
+	})
+}
+
+func (s *Server) handleListDatasets(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"datasets": s.mgr.ListDatasets(),
+	})
+}
+
+func (s *Server) handleMountDataset(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path  string `json:"path"`
+		Label string `json:"label"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return
+	}
+	p := expandTilde(strings.TrimSpace(body.Path))
+	if p == "" {
+		writeError(w, http.StatusBadRequest, "path is required")
+		return
+	}
+	ds, err := s.mgr.MountPath(p, "", strings.TrimSpace(body.Label))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dataset": ds,
+	})
+}
+
+func (s *Server) handleUploadDataset(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseMultipartForm(512 << 20); err != nil {
+		writeError(w, http.StatusBadRequest, "parse multipart upload: "+err.Error())
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "missing multipart field 'file': "+err.Error())
+		return
+	}
+	defer file.Close()
+
+	datasetKey := strings.TrimSpace(r.FormValue("dataset_key"))
+	if datasetKey == "" {
+		datasetKey = strings.TrimSpace(r.URL.Query().Get("dataset_key"))
+	}
+	label := strings.TrimSpace(r.FormValue("label"))
+	if label == "" {
+		label = strings.TrimSpace(r.URL.Query().Get("label"))
+	}
+
+	ds, err := s.mgr.SaveUpload(header.Filename, file, index.UploadOptions{
+		DatasetKey: datasetKey,
+		Label:      label,
+	})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dataset": ds,
+	})
+}
+
+func (s *Server) handleReloadDataset(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	ds, err := s.mgr.ReloadDataset(id)
+	if err != nil {
+		if errors.Is(err, index.ErrDatasetNotFound) {
+			writeError(w, http.StatusNotFound, fmt.Sprintf("dataset %q not found", id))
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dataset": ds,
+	})
+}
+
+func (s *Server) handleDeleteDataset(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !s.mgr.DeleteDataset(id) {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("dataset %q not found", id))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleDatasetTrials(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	q := r.URL.Query()
+	res, ok := s.mgr.QueryDatasetTrials(id, index.TrialQuery{
+		JobID:  q.Get("job_id"),
+		Status: q.Get("status"),
+		Search: q.Get("q"),
+		SortBy: q.Get("sort"),
+		Order:  q.Get("order"),
+	})
+	if !ok {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("dataset %q not found", id))
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleTrialIR(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rec, ok := s.mgr.GetTrial(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", id))
+		return
+	}
+	writeJSON(w, http.StatusOK, rec.IR)
+}
+
+func (s *Server) handleTrialChanges(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rep, ok := s.mgr.GetChanges(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", id))
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleTrialTimeline(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	tl, ok := s.mgr.GetTimeline(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", id))
+		return
+	}
+	writeJSON(w, http.StatusOK, tl)
+}
+
+func (s *Server) handleTrialPerfetto(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rec, ok := s.mgr.GetTrial(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", id))
+		return
+	}
+	tl, _ := s.mgr.GetTimeline(id)
+	trace := timeline.BuildPerfettoTrace(rec, tl)
+
+	safeID := strings.ReplaceAll(id, `"`, "")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-perfetto.json"`, safeID))
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(trace)
+}
+
+func (s *Server) handleTrialIssues(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rec, ok := s.mgr.GetTrial(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", id))
+		return
+	}
+	issues := rec.IR.Diagnostics
+	if issues == nil {
+		issues = []ir.Diagnostic{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"trial_id":        id,
+		"total_locations": len(issues),
+		"issues":          issues,
+	})
+}
+
+func (s *Server) handleTrialRaw(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rec, ok := s.mgr.GetTrial(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", id))
+		return
+	}
+	records := rec.RawRecords
+	if records == nil {
+		records = []any{}
+	}
+	total := len(records)
+
+	q := r.URL.Query()
+	offset := 0
+	limit := 200
+	if v, err := strconv.Atoi(q.Get("offset")); err == nil && v >= 0 {
+		offset = v
+	}
+	if v, err := strconv.Atoi(q.Get("limit")); err == nil && v > 0 && v <= 2000 {
+		limit = v
+	}
+	if offset > total {
+		offset = total
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"trial_id":    id,
+		"source_path": rec.RawFile,
+		"format":      rec.IR.Summary.Format,
+		"total_lines": total,
+		"offset":      offset,
+		"limit":       limit,
+		"records":     records[offset:end],
+	})
+}
+
+func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		writeError(w, http.StatusNotFound, "unknown api endpoint")
+		return
+	}
+	clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(r.URL.Path)), "/")
+	if clean == "" || clean == "." {
+		clean = "index.html"
+	}
+	if f, err := s.webFS.Open(clean); err == nil {
+		stat, _ := f.Stat()
+		f.Close()
+		if stat != nil && !stat.IsDir() {
+			http.FileServer(http.FS(s.webFS)).ServeHTTP(w, r)
+			return
+		}
+	}
+	// Fallback to index.html for SPA client routing
+	data, err := fs.ReadFile(s.webFS, "index.html")
+	if err != nil {
+		http.Error(w, "embedded index.html missing", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func expandTilde(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"error": msg})
+}

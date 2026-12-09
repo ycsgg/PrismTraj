@@ -1,0 +1,21 @@
+# Build outputs
+/bin/
+/dist/
+web/dist/
+web/node_modules/
+*.tsbuildinfo
+internal/webembed/dist/*
+!internal/webembed/dist/.gitkeep
+
+# Local docs & caches
+arch.md
+*.db
+*.db-wal
+*.db-shm
+.cache/
+
+# OS & editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp

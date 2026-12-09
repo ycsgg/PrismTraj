@@ -1,0 +1,342 @@
+package adapter
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/prismtraj/prismtraj/internal/ir"
+)
+
+// parseATIFFile parses a Harbor / PrismBench standard ATIF trajectory.json file.
+func parseATIFFile(path, datasetID, jobID string) (*ir.TrialRecord, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("parse ATIF %q: %w", path, err)
+	}
+
+	baseName := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	sessionID := firstNonEmpty(asString(doc["session_id"]), baseName)
+	model := asString(doc["model"])
+	if agent := asMap(doc["agent"]); agent != nil && model == "" {
+		model = firstNonEmpty(asString(agent["model_name"]), asString(agent["model"]))
+	}
+
+	axes := map[string]string{}
+	if axMap := asMap(doc["axes"]); axMap != nil {
+		for k, v := range axMap {
+			axes[k] = asString(v)
+		}
+	}
+	if model != "" && axes["model"] == "" {
+		axes["model"] = model
+	}
+
+	seg := ir.Segment{
+		Index:        0,
+		BoundaryKind: ir.BoundaryInitial,
+	}
+
+	var rawSpans []ir.RawTelemetryEvent
+	var firstTS, lastTS *time.Time
+	var turns, totalIn, totalOut, totalCached, toolCalls, toolErrors, netRequests int
+	var totalCost float64
+
+	steps := asSlice(doc["steps"])
+	for idx, rawStep := range steps {
+		sm := asMap(rawStep)
+		if sm == nil {
+			continue
+		}
+		stepID := asInt(sm["step_id"])
+		if stepID == 0 {
+			stepID = idx + 1
+		}
+		ts := parseTime(asString(sm["timestamp"]))
+		if ts != nil {
+			if firstTS == nil || ts.Before(*firstTS) {
+				cp := *ts
+				firstTS = &cp
+			}
+			if lastTS == nil || ts.After(*lastTS) {
+				cp := *ts
+				lastTS = &cp
+			}
+		}
+
+		source := strings.ToLower(asString(sm["source"]))
+		stream := strings.ToLower(asString(sm["stream"]))
+		role := "assistant"
+		switch source {
+		case "user":
+			role = "user"
+		case "system":
+			role = "system"
+		case "tool", "environment":
+			role = "tool"
+		}
+
+		var blocks []ir.ContentBlock
+		if reasoning := asString(sm["reasoning_content"]); reasoning != "" {
+			blocks = append(blocks, ir.ContentBlock{Type: "thinking", Text: reasoning})
+		}
+		if text := asString(sm["message"]); text != "" {
+			blocks = append(blocks, ir.ContentBlock{Type: "text", Text: text})
+		}
+		for _, tcRaw := range asSlice(sm["tool_calls"]) {
+			tc := asMap(tcRaw)
+			if tc == nil {
+				continue
+			}
+			toolCalls++
+			name := firstNonEmpty(asString(tc["function_name"]), asString(tc["name"]))
+			callID := firstNonEmpty(asString(tc["tool_call_id"]), asString(tc["id"]))
+			rawArgs := asString(tc["arguments"])
+			if rawArgs == "" && tc["arguments"] != nil {
+				b, _ := json.Marshal(tc["arguments"])
+				rawArgs = string(b)
+			}
+			blocks = append(blocks, ir.ContentBlock{
+				Type:         "tool_use",
+				ToolCallID:   callID,
+				ToolName:     name,
+				ToolInput:    parseToolArguments(rawArgs),
+				ToolInputRaw: rawArgs,
+			})
+		}
+		if obs := asMap(sm["observation"]); obs != nil {
+			if results := asSlice(obs["results"]); len(results) > 0 {
+				for _, rr := range results {
+					rm := asMap(rr)
+					if rm == nil {
+						continue
+					}
+					isErr := asBool(rm["is_error"])
+					if isErr {
+						toolErrors++
+					}
+					blocks = append(blocks, ir.ContentBlock{
+						Type:       "tool_result",
+						ToolCallID: asString(rm["source_call_id"]),
+						Content:    extractAnyText(rm["content"]),
+						IsError:    isErr,
+					})
+				}
+			} else {
+				content := extractAnyText(obs)
+				if content != "" {
+					blocks = append(blocks, ir.ContentBlock{
+						Type:    "tool_result",
+						Content: content,
+					})
+				}
+			}
+		}
+
+		metrics := asMap(sm["metrics"])
+		var usage *ir.MessageUsage
+		var durMS, ttftMS int64
+		if metrics != nil {
+			inT := asInt(firstNonNil(metrics["prompt_tokens"], metrics["input_tokens"]))
+			outT := asInt(firstNonNil(metrics["completion_tokens"], metrics["output_tokens"]))
+			cachedT := asInt(firstNonNil(metrics["cached_tokens"], metrics["cache_read_tokens"]))
+			cost := asFloat(firstNonNil(metrics["cost_usd"], metrics["cost_native"]))
+			durMS = int64(asInt(metrics["duration_ms"]))
+			ttftMS = int64(asInt(metrics["ttft_ms"]))
+			totalIn += inT
+			totalOut += outT
+			totalCached += cachedT
+			totalCost += cost
+			if inT > 0 || outT > 0 || cost > 0 {
+				usage = &ir.MessageUsage{
+					InputTokens:  inT,
+					OutputTokens: outT,
+					CachedTokens: cachedT,
+					CostNative:   cost,
+					Currency:     "USD",
+				}
+			}
+		}
+
+		if role == "assistant" {
+			turns++
+		}
+		if stream == "net" {
+			netRequests++
+		}
+
+		msg := ir.Message{
+			ConvID:     "main",
+			SegIdx:     0,
+			MsgIdx:     len(seg.Messages),
+			Seq:        int64(stepID),
+			Turn:       turns,
+			Role:       role,
+			TS:         ts,
+			DurationMS: durMS,
+			TTFTMS:     ttftMS,
+			Model:      model,
+			Usage:      usage,
+			Blocks:     blocks,
+			RawRef:     &ir.RawRef{File: path, Line: stepID, Seq: int64(stepID)},
+		}
+		msg.Ref = fmt.Sprintf("m/0/%d", msg.MsgIdx)
+		msg.Summary = summarizeMessage(&msg)
+		seg.Messages = append(seg.Messages, msg)
+
+		rawTS := time.Time{}
+		if ts != nil {
+			rawTS = *ts
+		}
+		spanStream := stream
+		if spanStream == "" {
+			if role == "assistant" {
+				spanStream = "llm"
+			} else {
+				spanStream = "tool"
+			}
+		}
+		ev := ir.RawTelemetryEvent{
+			Stream:     spanStream,
+			Seq:        int64(stepID),
+			TS:         rawTS,
+			Turn:       turns,
+			MsgRef:     msg.Ref,
+			ConvID:     "main",
+			Label:      fmt.Sprintf("Step %d (%s)", stepID, firstNonEmpty(source, role)),
+			Model:      model,
+			DurationMS: durMS,
+			TTFTMS:     ttftMS,
+		}
+		if usage != nil {
+			ev.InputTokens = usage.InputTokens
+			ev.OutputTokens = usage.OutputTokens
+			ev.CachedTokens = usage.CachedTokens
+			ev.CostNative = usage.CostNative
+			ev.Currency = usage.Currency
+		}
+		rawSpans = append(rawSpans, ev)
+	}
+
+	// Read final_metrics if present
+	var reward *ir.Reward
+	displayStatus := ir.StatusUnknown
+	if fm := asMap(doc["final_metrics"]); fm != nil {
+		if totalIn == 0 {
+			totalIn = asInt(firstNonNil(fm["total_prompt_tokens"], fm["input_tokens"]))
+		}
+		if totalOut == 0 {
+			totalOut = asInt(firstNonNil(fm["total_completion_tokens"], fm["output_tokens"]))
+		}
+		if totalCached == 0 {
+			totalCached = asInt(firstNonNil(fm["total_cached_tokens"], fm["cached_tokens"]))
+		}
+		if totalCost == 0 {
+			totalCost = asFloat(firstNonNil(fm["total_cost_usd"], fm["cost_usd"]))
+		}
+		if passedVal, ok := fm["passed"].(bool); ok {
+			score := asFloat(fm["score"])
+			if score == 0 && passedVal {
+				score = 1
+			}
+			reward = &ir.Reward{Passed: passedVal, Score: score}
+			if passedVal {
+				displayStatus = ir.StatusPassed
+			} else {
+				displayStatus = ir.StatusFailed
+			}
+		}
+	}
+
+	wallMS := int64(0)
+	if firstTS != nil && lastTS != nil {
+		wallMS = lastTS.Sub(*firstTS).Milliseconds()
+	}
+	cacheHitRate := 0.0
+	if totalIn > 0 {
+		cacheHitRate = math.Round((float64(totalCached)/float64(totalIn))*10000) / 10000
+	}
+
+	var scorePtr *float64
+	var passedPtr *bool
+	if reward != nil {
+		s := reward.Score
+		p := reward.Passed
+		scorePtr = &s
+		passedPtr = &p
+	}
+
+	conv := ir.Conversation{
+		ID:           "main",
+		Title:        "Main Conversation",
+		IsMain:       true,
+		AgentRole:    "primary",
+		MessageCount: len(seg.Messages),
+		Segments:     []ir.Segment{seg},
+	}
+
+	trialIR := &ir.TrialIR{
+		Summary: ir.TrialSummary{
+			ID:            sanitizeID(sessionID),
+			DatasetID:     datasetID,
+			JobID:         jobID,
+			TaskID:        firstNonEmpty(axes["benchmark"], baseName),
+			Name:          baseName,
+			GroupKey:      "atif-v1",
+			SourcePath:    path,
+			Format:        ir.FormatATIFV1,
+			Axes:          axes,
+			DisplayStatus: displayStatus,
+			Score:         scorePtr,
+			Passed:        passedPtr,
+			Metrics: ir.TrialMetrics{
+				Turns:        turns,
+				MessageCount: len(seg.Messages),
+				InputTokens:  totalIn,
+				OutputTokens: totalOut,
+				CachedTokens: totalCached,
+				CacheHitRate: cacheHitRate,
+				CostNative:   math.Round(totalCost*1000000) / 1000000,
+				Currency:     "USD",
+				WallMS:       wallMS,
+				ToolCalls:    toolCalls,
+				ToolErrors:   toolErrors,
+				NetRequests:  netRequests,
+			},
+			StartedAt:  firstTS,
+			FinishedAt: lastTS,
+		},
+		Outcome: ir.Outcome{
+			DisplayStatus: displayStatus,
+			Reward:        reward,
+		},
+		Conversations: []ir.Conversation{conv},
+		Tools:         []ir.ToolDecl{},
+		Diagnostics:   []ir.Diagnostic{},
+	}
+	buildToolStats(trialIR)
+
+	return &ir.TrialRecord{
+		IR:         trialIR,
+		RawSpans:   rawSpans,
+		RawRecords: []any{doc},
+		RawFile:    path,
+	}, nil
+}
+
+func firstNonNil(vals ...any) any {
+	for _, v := range vals {
+		if v != nil {
+			return v
+		}
+	}
+	return nil
+}
