@@ -118,98 +118,201 @@ type indexedDoc struct {
 // Engine is a concurrency-safe, pure-Go full-text inverted index across all mounted trials.
 // It supports multi-term AND queries, quoted exact phrases, CJK & code substrings, and regex.
 type Engine struct {
-	mu       sync.RWMutex
-	docs     map[uint32]*indexedDoc
-	docOrder []uint32
-	byTrial  map[string][]uint32
-	postings map[string][]uint32 // lowercase token / CJK bigram -> sorted doc IDs
-	nextID   uint32
+	mu            sync.RWMutex
+	docs          map[uint32]*indexedDoc
+	docOrder      []uint32
+	byTrial       map[string][]uint32
+	asciiPostings map[uint32][]uint32 // packed ASCII alnum 3-gram -> sorted doc IDs
+	postings      map[string][]uint32 // CJK unigram / bigram -> sorted doc IDs
+	nextID        uint32
 }
 
 // NewEngine constructs an empty full-text search engine.
 func NewEngine() *Engine {
 	return &Engine{
-		docs:     make(map[uint32]*indexedDoc),
-		byTrial:  make(map[string][]uint32),
-		postings: make(map[string][]uint32),
+		docs:          make(map[uint32]*indexedDoc),
+		byTrial:       make(map[string][]uint32),
+		asciiPostings: make(map[uint32][]uint32),
+		postings:      make(map[string][]uint32),
+	}
+}
+
+type preparedDoc struct {
+	doc        *indexedDoc
+	asciiStart int
+	asciiEnd   int
+	cjkTokens  []string
+}
+
+// PreparedTrial holds pre-extracted searchable documents and deduplicated index tokens
+// built outside the Engine lock so multi-trial indexing can run concurrently.
+type PreparedTrial struct {
+	trialID  string
+	docs     []preparedDoc
+	asciiBuf []uint32
+}
+
+// PrepareTrial extracts and tokenizes all searchable documents for a TrialRecord without locking.
+func PrepareTrial(rec *ir.TrialRecord) *PreparedTrial {
+	if rec == nil || rec.IR == nil {
+		return nil
+	}
+	extracted := extractTrialDocs(rec)
+	if len(extracted) == 0 {
+		return &PreparedTrial{trialID: rec.IR.Summary.ID}
+	}
+	pdocs := make([]preparedDoc, len(extracted))
+	asciiSeen := make(map[uint32]uint32, 256)
+	var cjkSeen map[string]uint32
+	asciiBuf := make([]uint32, 0, len(extracted)*32)
+
+	for i, d := range extracted {
+		gen := uint32(i + 1)
+		start := len(asciiBuf)
+		cjkToks := extractIndexTokensInto(d.lowerText, gen, asciiSeen, &asciiBuf, &cjkSeen)
+		pdocs[i] = preparedDoc{
+			doc:        d,
+			asciiStart: start,
+			asciiEnd:   len(asciiBuf),
+			cjkTokens:  cjkToks,
+		}
+	}
+	return &PreparedTrial{
+		trialID:  rec.IR.Summary.ID,
+		docs:     pdocs,
+		asciiBuf: asciiBuf,
 	}
 }
 
 // IndexTrial extracts all searchable text from a TrialRecord and adds it to the inverted index.
 // If the trial was already indexed, its previous entries are replaced.
 func (e *Engine) IndexTrial(rec *ir.TrialRecord) {
-	if rec == nil || rec.IR == nil {
+	prep := PrepareTrial(rec)
+	if prep == nil {
 		return
 	}
-	trialID := rec.IR.Summary.ID
+	e.IndexPreparedBatch([]*PreparedTrial{prep}, nil)
+}
 
+// IndexPreparedBatch atomically merges a batch of pre-tokenized trials into the inverted index.
+// Optional overrideTrialIDs (same length as batch) rebinds trial IDs if disambiguated at mount time.
+func (e *Engine) IndexPreparedBatch(batch []*PreparedTrial, overrideTrialIDs []string) {
+	if len(batch) == 0 {
+		return
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if oldIDs, exists := e.byTrial[trialID]; exists && len(oldIDs) > 0 {
-		e.removeTrialLocked(trialID)
-	}
-
-	extracted := extractTrialDocs(rec)
-	if len(extracted) == 0 {
-		return
-	}
-
-	ids := make([]uint32, 0, len(extracted))
-	for _, d := range extracted {
-		e.nextID++
-		d.id = e.nextID
-		e.docs[d.id] = d
-		e.docOrder = append(e.docOrder, d.id)
-		ids = append(ids, d.id)
-
-		for tok := range extractIndexTokens(d.lowerText) {
-			e.postings[tok] = append(e.postings[tok], d.id)
+	// Collect any existing trial IDs being replaced so we can clean them in a single pass.
+	var stale []string
+	for i, pt := range batch {
+		if pt == nil {
+			continue
+		}
+		tid := pt.trialID
+		if i < len(overrideTrialIDs) && overrideTrialIDs[i] != "" {
+			tid = overrideTrialIDs[i]
+		}
+		if oldIDs, exists := e.byTrial[tid]; exists && len(oldIDs) > 0 {
+			stale = append(stale, tid)
 		}
 	}
-	e.byTrial[trialID] = ids
+	if len(stale) > 0 {
+		e.removeTrialsLocked(stale)
+	}
+
+	for i, pt := range batch {
+		if pt == nil || len(pt.docs) == 0 {
+			continue
+		}
+		tid := pt.trialID
+		if i < len(overrideTrialIDs) && overrideTrialIDs[i] != "" {
+			tid = overrideTrialIDs[i]
+		}
+		ids := make([]uint32, 0, len(pt.docs))
+		for _, pd := range pt.docs {
+			d := pd.doc
+			d.trialID = tid
+			e.nextID++
+			d.id = e.nextID
+			e.docs[d.id] = d
+			e.docOrder = append(e.docOrder, d.id)
+			ids = append(ids, d.id)
+			for _, gram := range pt.asciiBuf[pd.asciiStart:pd.asciiEnd] {
+				e.asciiPostings[gram] = append(e.asciiPostings[gram], d.id)
+			}
+			for _, tok := range pd.cjkTokens {
+				e.postings[tok] = append(e.postings[tok], d.id)
+			}
+		}
+		e.byTrial[tid] = ids
+	}
 }
 
 // RemoveTrial deletes a trial's documents from the search index.
 func (e *Engine) RemoveTrial(trialID string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.removeTrialLocked(trialID)
+	e.RemoveTrials([]string{trialID})
 }
 
-func (e *Engine) removeTrialLocked(trialID string) {
-	ids, ok := e.byTrial[trialID]
-	if !ok {
+// RemoveTrials deletes multiple trials' documents from the search index in a single pass.
+func (e *Engine) RemoveTrials(trialIDs []string) {
+	if len(trialIDs) == 0 {
 		return
 	}
-	removed := make(map[uint32]bool, len(ids))
-	for _, id := range ids {
-		removed[id] = true
-		delete(e.docs, id)
-	}
-	delete(e.byTrial, trialID)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.removeTrialsLocked(trialIDs)
+}
 
-	if len(removed) > 0 {
-		keptOrder := e.docOrder[:0]
-		for _, id := range e.docOrder {
+func (e *Engine) removeTrialsLocked(trialIDs []string) {
+	removed := make(map[uint32]bool)
+	for _, trialID := range trialIDs {
+		ids, ok := e.byTrial[trialID]
+		if !ok {
+			continue
+		}
+		for _, id := range ids {
+			removed[id] = true
+			delete(e.docs, id)
+		}
+		delete(e.byTrial, trialID)
+	}
+	if len(removed) == 0 {
+		return
+	}
+	keptOrder := e.docOrder[:0]
+	for _, id := range e.docOrder {
+		if !removed[id] {
+			keptOrder = append(keptOrder, id)
+		}
+	}
+	e.docOrder = keptOrder
+
+	for gram, list := range e.asciiPostings {
+		kept := list[:0]
+		for _, id := range list {
 			if !removed[id] {
-				keptOrder = append(keptOrder, id)
+				kept = append(kept, id)
 			}
 		}
-		e.docOrder = keptOrder
+		if len(kept) == 0 {
+			delete(e.asciiPostings, gram)
+		} else {
+			e.asciiPostings[gram] = kept
+		}
+	}
 
-		for tok, list := range e.postings {
-			kept := list[:0]
-			for _, id := range list {
-				if !removed[id] {
-					kept = append(kept, id)
-				}
+	for tok, list := range e.postings {
+		kept := list[:0]
+		for _, id := range list {
+			if !removed[id] {
+				kept = append(kept, id)
 			}
-			if len(kept) == 0 {
-				delete(e.postings, tok)
-			} else {
-				e.postings[tok] = kept
-			}
+		}
+		if len(kept) == 0 {
+			delete(e.postings, tok)
+		} else {
+			e.postings[tok] = kept
 		}
 	}
 }
@@ -448,8 +551,15 @@ func (e *Engine) selectCandidatesLocked(terms []string, isRegex bool) []uint32 {
 	var lists [][]uint32
 	for _, term := range terms {
 		lower := strings.ToLower(term)
-		toks := extractQueryIndexTokens(lower)
-		for _, tok := range toks {
+		asciiGrams, cjkToks := extractQueryIndexTokens(lower)
+		for _, gram := range asciiGrams {
+			posting := e.asciiPostings[gram]
+			if len(posting) == 0 {
+				return nil
+			}
+			lists = append(lists, posting)
+		}
+		for _, tok := range cjkToks {
 			posting := e.postings[tok]
 			if len(posting) == 0 {
 				return nil
@@ -501,8 +611,7 @@ func extractTrialDocs(rec *ir.TrialRecord) []*indexedDoc {
 	sum := rec.IR.Summary
 	var docs []*indexedDoc
 
-	makeBase := func(convID, convTitle string, isSub bool, msgRef string, turn int, seq int64, role, blockType, toolName, domain string, isErr bool, text string) *indexedDoc {
-		text = strings.TrimSpace(text)
+	makeBaseWithLower := func(convID, convTitle string, isSub bool, msgRef string, turn int, seq int64, role, blockType, toolName, domain string, isErr bool, text, lowerText string) *indexedDoc {
 		if text == "" {
 			return nil
 		}
@@ -527,8 +636,16 @@ func extractTrialDocs(rec *ir.TrialRecord) []*indexedDoc {
 			domain:        domain,
 			isError:       isErr,
 			text:          text,
-			lowerText:     strings.ToLower(text),
+			lowerText:     lowerText,
 		}
+	}
+
+	makeBase := func(convID, convTitle string, isSub bool, msgRef string, turn int, seq int64, role, blockType, toolName, domain string, isErr bool, text string) *indexedDoc {
+		text = strings.TrimSpace(text)
+		if text == "" {
+			return nil
+		}
+		return makeBaseWithLower(convID, convTitle, isSub, msgRef, turn, seq, role, blockType, toolName, domain, isErr, text, strings.ToLower(text))
 	}
 
 	for _, conv := range rec.IR.Conversations {
@@ -561,11 +678,23 @@ func extractTrialDocs(rec *ir.TrialRecord) []*indexedDoc {
 							docs = append(docs, d)
 						}
 					case "tool_result":
-						content := b.Content
-						if b.ToolName != "" && !strings.Contains(strings.ToLower(content), strings.ToLower(b.ToolName)) {
-							content = "[" + b.ToolName + "] " + content
+						trimmed := strings.TrimSpace(b.Content)
+						lowerTrimmed := strings.ToLower(trimmed)
+						text := trimmed
+						lowerText := lowerTrimmed
+						if b.ToolName != "" {
+							lowerTool := strings.ToLower(b.ToolName)
+							if !strings.Contains(lowerTrimmed, lowerTool) {
+								if trimmed == "" {
+									text = "[" + b.ToolName + "]"
+									lowerText = "[" + lowerTool + "]"
+								} else {
+									text = "[" + b.ToolName + "] " + trimmed
+									lowerText = "[" + lowerTool + "] " + lowerTrimmed
+								}
+							}
 						}
-						if d := makeBase(conv.ID, conv.Title, isSub, msg.Ref, msg.Turn, msg.Seq, msg.Role, "tool_result", b.ToolName, "", b.IsError, content); d != nil {
+						if d := makeBaseWithLower(conv.ID, conv.Title, isSub, msg.Ref, msg.Turn, msg.Seq, msg.Role, "tool_result", b.ToolName, "", b.IsError, text, lowerText); d != nil {
 							docs = append(docs, d)
 						}
 					}
@@ -664,74 +793,136 @@ func isNetBlockedAction(action string) bool {
 		strings.Contains(a, "block") || strings.Contains(a, "silenced") || strings.Contains(a, "deny")
 }
 
-// extractIndexTokens generates lowercase index keys for a document:
-// - ASCII alphanumeric 3-grams (capped per doc to bound memory on huge outputs) for fast code/substring search
-// - CJK unigrams & bigrams for instant Chinese search
-func extractIndexTokens(lower string) map[string]struct{} {
-	toks := make(map[string]struct{}, 64)
-	runes := []rune(lower)
-
-	// Cap indexed runes per massive single block to 120k runes (exact substring check still runs on full text if needed via fallback or within cap).
-	// Wait: to keep candidate selection 100% lossless (zero false negatives!), we index all distinct 3-grams / CJK tokens.
-	// In practice distinct ASCII 3-grams per doc are bounded by a few thousand even on 100KB logs.
+// extractIndexTokensInto scans lowercase UTF-8 bytes directly (zero []rune conversion and
+// zero string allocations for ASCII 3-grams) to append deduplicated packed ASCII alnum 3-grams
+// into *asciiBuf and return deduplicated CJK unigrams/bigrams.
+func extractIndexTokensInto(
+	lower string,
+	gen uint32,
+	asciiSeen map[uint32]uint32,
+	asciiBuf *[]uint32,
+	cjkSeen *map[string]uint32,
+) []string {
+	var cjkTokens []string
 	var prevCJK rune
-	for i := 0; i < len(runes); i++ {
-		r := runes[i]
-		if isCJK(r) {
-			toks[string(r)] = struct{}{}
-			if prevCJK != 0 {
-				toks[string([]rune{prevCJK, r})] = struct{}{}
+	var b0, b1 byte
+	asciiRun := 0
+
+	for i := 0; i < len(lower); {
+		c := lower[i]
+		if c < utf8.RuneSelf {
+			prevCJK = 0
+			if isASCIIAlphaNumByte(c) {
+				asciiRun++
+				if asciiRun >= 3 {
+					gram := uint32(b0)<<16 | uint32(b1)<<8 | uint32(c)
+					if asciiSeen[gram] != gen {
+						asciiSeen[gram] = gen
+						*asciiBuf = append(*asciiBuf, gram)
+					}
+				}
+				b0, b1 = b1, c
+			} else {
+				asciiRun = 0
 			}
-			prevCJK = r
+			i++
 			continue
 		}
-		prevCJK = 0
 
-		if isASCIIAlphaNum(r) {
-			if i+2 < len(runes) && isASCIIAlphaNum(runes[i+1]) && isASCIIAlphaNum(runes[i+2]) {
-				toks[string([]rune{r, runes[i+1], runes[i+2]})] = struct{}{}
+		asciiRun = 0
+		r, size := utf8.DecodeRuneInString(lower[i:])
+		i += size
+		if isCJK(r) {
+			if *cjkSeen == nil {
+				*cjkSeen = make(map[string]uint32, 32)
 			}
+			uni := string(r)
+			if (*cjkSeen)[uni] != gen {
+				(*cjkSeen)[uni] = gen
+				cjkTokens = append(cjkTokens, uni)
+			}
+			if prevCJK != 0 {
+				bi := string([]rune{prevCJK, r})
+				if (*cjkSeen)[bi] != gen {
+					(*cjkSeen)[bi] = gen
+					cjkTokens = append(cjkTokens, bi)
+				}
+			}
+			prevCJK = r
+		} else {
+			prevCJK = 0
 		}
 	}
-	return toks
+	return cjkTokens
 }
 
 // extractQueryIndexTokens extracts guaranteed-subset index keys for a query term.
-// Every returned key MUST appear in extractIndexTokens(doc.lowerText) if doc contains the term!
-func extractQueryIndexTokens(lowerTerm string) []string {
-	runes := []rune(lowerTerm)
-	seen := make(map[string]bool)
-	var out []string
-	add := func(s string) {
-		if !seen[s] {
-			seen[s] = true
-			out = append(out, s)
+// Every returned key MUST appear in extractIndexTokensInto(doc.lowerText, ...) if doc contains the term!
+func extractQueryIndexTokens(lowerTerm string) ([]uint32, []string) {
+	var asciiGrams []uint32
+	var asciiSeen map[uint32]bool
+	var cjkTokens []string
+	var cjkSeen map[string]bool
+
+	addASCII := func(gram uint32) {
+		if asciiSeen == nil {
+			asciiSeen = make(map[uint32]bool, 8)
+		}
+		if !asciiSeen[gram] {
+			asciiSeen[gram] = true
+			asciiGrams = append(asciiGrams, gram)
+		}
+	}
+	addCJK := func(s string) {
+		if cjkSeen == nil {
+			cjkSeen = make(map[string]bool, 8)
+		}
+		if !cjkSeen[s] {
+			cjkSeen[s] = true
+			cjkTokens = append(cjkTokens, s)
 		}
 	}
 
 	var prevCJK rune
-	for i := 0; i < len(runes); i++ {
-		r := runes[i]
-		if isCJK(r) {
-			if prevCJK != 0 {
-				add(string([]rune{prevCJK, r}))
+	var b0, b1 byte
+	asciiRun := 0
+
+	for i := 0; i < len(lowerTerm); {
+		c := lowerTerm[i]
+		if c < utf8.RuneSelf {
+			prevCJK = 0
+			if isASCIIAlphaNumByte(c) {
+				asciiRun++
+				if asciiRun >= 3 {
+					addASCII(uint32(b0)<<16 | uint32(b1)<<8 | uint32(c))
+				}
+				b0, b1 = b1, c
 			} else {
-				add(string(r))
+				asciiRun = 0
 			}
-			prevCJK = r
+			i++
 			continue
 		}
-		prevCJK = 0
 
-		if isASCIIAlphaNum(r) && i+2 < len(runes) && isASCIIAlphaNum(runes[i+1]) && isASCIIAlphaNum(runes[i+2]) {
-			add(string([]rune{r, runes[i+1], runes[i+2]}))
+		asciiRun = 0
+		r, size := utf8.DecodeRuneInString(lowerTerm[i:])
+		i += size
+		if isCJK(r) {
+			if prevCJK != 0 {
+				addCJK(string([]rune{prevCJK, r}))
+			} else {
+				addCJK(string(r))
+			}
+			prevCJK = r
+		} else {
+			prevCJK = 0
 		}
 	}
-	return out
+	return asciiGrams, cjkTokens
 }
 
-func isASCIIAlphaNum(r rune) bool {
-	return (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+func isASCIIAlphaNumByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
 }
 
 func isCJK(r rune) bool {

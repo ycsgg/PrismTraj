@@ -962,6 +962,7 @@ export function AnalyticsView({
                           name={t('paretoOther')}
                           data={otherPoints}
                           fill="#64748b"
+                          isAnimationActive={false}
                           shape={(props: unknown) => {
                             const p = props as ScatterNodeProps;
                             return (
@@ -986,6 +987,7 @@ export function AnalyticsView({
                           name={t('paretoFrontier')}
                           data={frontierPoints}
                           fill="#2563eb"
+                          isAnimationActive={false}
                           line={{ stroke: '#2563eb', strokeWidth: 2, strokeDasharray: '6 4' }}
                           lineType="joint"
                           shape={(props: unknown) => {

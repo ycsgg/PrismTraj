@@ -30,7 +30,7 @@ interface RightSummaryPanelProps {
   onOpenChangesTab?: () => void;
 }
 
-export function RightSummaryPanel({
+export const RightSummaryPanel = React.memo(function RightSummaryPanel({
   ir,
   changes,
   activeConvId,
@@ -486,7 +486,7 @@ export function RightSummaryPanel({
       </CollapsibleCard>
     </aside>
   );
-}
+});
 
 function CollapsibleCard({
   title,

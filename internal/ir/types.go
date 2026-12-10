@@ -1,6 +1,9 @@
 package ir
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // SourceKind identifies how a dataset was loaded into PrismTraj.
 type SourceKind string
@@ -80,7 +83,7 @@ type JobSummary struct {
 type TrialRecord struct {
 	IR           *TrialIR
 	RawSpans     []RawTelemetryEvent // Unified chronological events for timeline/Perfetto generation
-	RawRecords   []any               // Original JSON records for /raw endpoint (populated lazily or cached)
+	RawRecords   []json.RawMessage   // Original JSON records for /raw endpoint (populated lazily or cached)
 	RawFile      string              // Source file path (or zip entry name) for /raw
 	WorkspaceDir string              // Optional local workspace/ dir for ground-truth file change verification
 }

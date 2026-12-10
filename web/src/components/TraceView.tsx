@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   ChevronUp,
@@ -19,6 +19,11 @@ import type { Conversation, Diagnostic, Message, PinnedTarget, Segment, TrialIR 
 import { useI18n } from '../i18n';
 import { messageToSearchText } from '../utils/format';
 import { MessageRow } from './MessageRow';
+import {
+  VirtualMessageList,
+  type VirtualMessageListHandle,
+  type VirtualStreamItem,
+} from './VirtualMessageList';
 
 interface TraceViewProps {
   ir: TrialIR;
@@ -40,6 +45,8 @@ interface TraceViewProps {
   onOpenRaw: (seq?: number) => void;
   onJumpToRef: (ref: string, convId?: string) => void;
 }
+
+const EMPTY_DIAGNOSTICS: Diagnostic[] = [];
 
 export function TraceView({
   ir,
@@ -63,12 +70,35 @@ export function TraceView({
 }: TraceViewProps) {
   const { t } = useI18n();
   const findInputRef = useRef<HTMLInputElement>(null);
-  const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const listRef = useRef<VirtualMessageListHandle>(null);
   const [hitIdx, setHitIdx] = useState(0);
   const [showHitsList, setShowHitsList] = useState(false);
 
   const activeConv: Conversation =
     ir.conversations.find((c) => c.id === activeConvId) ?? ir.conversations[0];
+  const resolvedConvId = activeConv?.id ?? activeConvId;
+
+  const streamItems = useMemo<VirtualStreamItem[]>(() => {
+    if (!activeConv) return [];
+    const out: VirtualStreamItem[] = [];
+    for (const seg of activeConv.segments) {
+      if (seg.index > 0) {
+        out.push({
+          type: 'segment_divider',
+          key: `seg-${seg.index}`,
+          segment: seg,
+        });
+      }
+      for (const msg of seg.messages) {
+        out.push({
+          type: 'message',
+          key: msg.ref,
+          message: msg,
+        });
+      }
+    }
+    return out;
+  }, [activeConv]);
 
   const allMessages = useMemo(
     () => activeConv?.segments.flatMap((s) => s.messages) ?? [],
@@ -100,14 +130,24 @@ export function TraceView({
     return map;
   }, [ir.diagnostics, activeConv]);
 
+  // Build searchable corpus lazily when ⌘F is open or a findQuery is active,
+  // avoiding repeated JSON.stringify across hundreds of messages on every keystroke.
+  const hasActiveFind = findOpen || findQuery.trim().length > 0;
+  const searchCorpus = useMemo(() => {
+    if (!hasActiveFind) return null;
+    return allMessages.map((msg) => {
+      const fullText = messageToSearchText(msg);
+      return { msg, fullText, lower: fullText.toLowerCase() };
+    });
+  }, [allMessages, hasActiveFind]);
+
   // Cross-collapsed search hits
   const searchHits = useMemo(() => {
     const q = findQuery.trim().toLowerCase();
-    if (!q) return [] as Array<{ msg: Message; snippet: string; count: number }>;
+    if (!q || !searchCorpus) return [] as Array<{ msg: Message; snippet: string; count: number }>;
     const hits: Array<{ msg: Message; snippet: string; count: number }> = [];
-    for (const msg of allMessages) {
-      const fullText = messageToSearchText(msg);
-      const lower = fullText.toLowerCase();
+    for (const entry of searchCorpus) {
+      const { msg, fullText, lower } = entry;
       const idx = lower.indexOf(q);
       if (idx !== -1) {
         let count = 0;
@@ -118,12 +158,34 @@ export function TraceView({
         }
         const start = Math.max(0, idx - 36);
         const end = Math.min(fullText.length, idx + q.length + 64);
-        const snippet = (start > 0 ? '…' : '') + fullText.slice(start, end).replace(/\s+/g, ' ') + (end < fullText.length ? '…' : '');
+        const snippet =
+          (start > 0 ? '…' : '') +
+          fullText.slice(start, end).replace(/\s+/g, ' ') +
+          (end < fullText.length ? '…' : '');
         hits.push({ msg, snippet, count });
       }
     }
     return hits;
-  }, [allMessages, findQuery]);
+  }, [searchCorpus, findQuery]);
+
+  const effectiveSearchQuery = findQuery.trim() ? findQuery : undefined;
+
+  const handleRowJumpToMsg = useCallback(
+    (ref: string) => {
+      onJumpToRef(ref, resolvedConvId);
+    },
+    [onJumpToRef, resolvedConvId]
+  );
+
+  const handleRowJumpSubagent = useCallback(
+    (subConvId?: string) => {
+      const target =
+        (subConvId && ir.conversations.find((c) => c.id === subConvId)) ||
+        ir.conversations.find((c) => !c.is_main);
+      if (target) onSelectConv(target.id);
+    },
+    [ir.conversations, onSelectConv]
+  );
 
   useEffect(() => {
     setHitIdx(0);
@@ -137,13 +199,58 @@ export function TraceView({
     }
   }, [findOpen]);
 
-  // Scroll into view on jumpTargetRef or selectedRef change
+  // Scroll into view on jumpTargetRef or selectedRef change (including trial/conv switch)
   useEffect(() => {
     const target = jumpTargetRef ?? selectedRef;
-    if (target && rowRefs.current[target]) {
-      rowRefs.current[target]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
-  }, [jumpTargetRef, selectedRef]);
+    if (!target || !listRef.current) return;
+    listRef.current.scrollToRef(target, { forceCenter: Boolean(jumpTargetRef) });
+  }, [jumpTargetRef, selectedRef, ir.summary.id, resolvedConvId]);
+
+  const renderSegmentDivider = useCallback(
+    (seg: Segment) => <SegmentBoundaryDivider segment={seg} />,
+    []
+  );
+
+  const renderMessage = useCallback(
+    (msg: Message) => {
+      const isPinned =
+        pinnedTarget !== null &&
+        pinnedTarget.conv_id === msg.conv_id &&
+        pinnedTarget.msg_idx === msg.msg_idx;
+
+      return (
+        <MessageRow
+          message={msg}
+          expanded={expandedRefs.has(msg.ref)}
+          selected={selectedRef === msg.ref}
+          isPinned={isPinned}
+          isJumpTarget={jumpTargetRef === msg.ref}
+          diagnostics={diagsByRef[msg.ref] ?? EMPTY_DIAGNOSTICS}
+          toolCallToMsgRef={toolCallToMsgRef}
+          searchQuery={effectiveSearchQuery}
+          onToggleExpand={onToggleExpand}
+          onTogglePin={onTogglePin}
+          onOpenRaw={onOpenRaw}
+          onJumpToMsg={handleRowJumpToMsg}
+          onJumpSubagent={handleRowJumpSubagent}
+        />
+      );
+    },
+    [
+      pinnedTarget,
+      expandedRefs,
+      selectedRef,
+      jumpTargetRef,
+      diagsByRef,
+      toolCallToMsgRef,
+      effectiveSearchQuery,
+      onToggleExpand,
+      onTogglePin,
+      onOpenRaw,
+      handleRowJumpToMsg,
+      handleRowJumpSubagent,
+    ]
+  );
 
   const jumpToHit = (index: number) => {
     if (searchHits.length === 0) return;
@@ -382,48 +489,15 @@ export function TraceView({
         </div>
       )}
 
-      {/* Message Stream */}
-      <div className="flex-1 overflow-y-auto px-4 py-3 space-y-2">
-        {activeConv.segments.map((seg) => (
-          <div key={seg.index} className="space-y-2">
-            {seg.index > 0 && <SegmentBoundaryDivider segment={seg} />}
-
-            {seg.messages.map((msg) => {
-              const isPinned =
-                pinnedTarget !== null &&
-                pinnedTarget.conv_id === msg.conv_id &&
-                pinnedTarget.msg_idx === msg.msg_idx;
-
-              return (
-                <MessageRow
-                  key={msg.ref}
-                  message={msg}
-                  expanded={expandedRefs.has(msg.ref)}
-                  selected={selectedRef === msg.ref}
-                  isPinned={isPinned}
-                  isJumpTarget={jumpTargetRef === msg.ref}
-                  diagnostics={diagsByRef[msg.ref] ?? []}
-                  toolCallToMsgRef={toolCallToMsgRef}
-                  searchQuery={findQuery}
-                  onToggleExpand={() => onToggleExpand(msg.ref)}
-                  onTogglePin={() => onTogglePin(msg)}
-                  onOpenRaw={onOpenRaw}
-                  onJumpToMsg={(ref) => onJumpToRef(ref, activeConv.id)}
-                  onJumpSubagent={(subConvId) => {
-                    const target =
-                      (subConvId && ir.conversations.find((c) => c.id === subConvId)) ||
-                      ir.conversations.find((c) => !c.is_main);
-                    if (target) onSelectConv(target.id);
-                  }}
-                  rowRef={(el) => {
-                    rowRefs.current[msg.ref] = el;
-                  }}
-                />
-              );
-            })}
-          </div>
-        ))}
-      </div>
+      {/* Message Stream (variable-height virtualized when > 80 items) */}
+      <VirtualMessageList
+        ref={listRef}
+        items={streamItems}
+        resetKey={`${ir.summary.id}:${resolvedConvId}`}
+        expandedRefs={expandedRefs}
+        renderSegmentDivider={renderSegmentDivider}
+        renderMessage={renderMessage}
+      />
     </div>
   );
 }
@@ -437,7 +511,7 @@ function SegmentBoundaryDivider({ segment }: { segment: Segment }) {
   const isToolset = segment.boundary_kind === 'toolset_change';
 
   return (
-    <div className="my-3 rounded-lg border border-dashed border-amber-500/45 bg-amber-500/6 dark:bg-amber-500/10 px-3 py-2">
+    <div className="rounded-lg border border-dashed border-amber-500/45 bg-amber-500/6 dark:bg-amber-500/10 px-3 py-2">
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
         <div className="flex flex-wrap items-center gap-2">
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-800 dark:text-amber-200 font-semibold">

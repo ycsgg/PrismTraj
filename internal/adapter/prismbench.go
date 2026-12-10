@@ -10,8 +10,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prismtraj/prismtraj/internal/ir"
@@ -379,7 +382,7 @@ func parsePrismBenchSource(src pbSource, datasetID, fallbackJobID string) (ir.Jo
 	// Read observations, comparisons, deliverables indexed by trial_id.
 	obsByTrial := map[string][]ir.Observation{}
 	if b, err := src.ReadFile("observations.jsonl"); err == nil {
-		if entries, err := readJSONLines(bytes.NewReader(b)); err == nil {
+		if entries, err := readJSONLinesRaw(bytes.NewReader(b)); err == nil {
 			for _, e := range entries {
 				var o ir.Observation
 				if json.Unmarshal(e.Raw, &o) == nil && o.TrialID != "" {
@@ -390,7 +393,7 @@ func parsePrismBenchSource(src pbSource, datasetID, fallbackJobID string) (ir.Jo
 	}
 	cmpByTrial := map[string][]ir.Comparison{}
 	if b, err := src.ReadFile("comparisons.jsonl"); err == nil {
-		if entries, err := readJSONLines(bytes.NewReader(b)); err == nil {
+		if entries, err := readJSONLinesRaw(bytes.NewReader(b)); err == nil {
 			for _, e := range entries {
 				var c ir.Comparison
 				if json.Unmarshal(e.Raw, &c) == nil {
@@ -406,7 +409,7 @@ func parsePrismBenchSource(src pbSource, datasetID, fallbackJobID string) (ir.Jo
 	}
 	dlvByTrial := map[string][]ir.Deliverable{}
 	if b, err := src.ReadFile("deliverables.jsonl"); err == nil {
-		if entries, err := readJSONLines(bytes.NewReader(b)); err == nil {
+		if entries, err := readJSONLinesRaw(bytes.NewReader(b)); err == nil {
 			for _, e := range entries {
 				var d ir.Deliverable
 				if json.Unmarshal(e.Raw, &d) == nil && d.TrialID != "" {
@@ -419,7 +422,7 @@ func parsePrismBenchSource(src pbSource, datasetID, fallbackJobID string) (ir.Jo
 	// Load trial metadata list: prefer trials.jsonl, else build from manifest.lock.json + trials/ directory.
 	var trialDocs []pbTrialDoc
 	if b, err := src.ReadFile("trials.jsonl"); err == nil {
-		if entries, err := readJSONLines(bytes.NewReader(b)); err == nil {
+		if entries, err := readJSONLinesRaw(bytes.NewReader(b)); err == nil {
 			for _, e := range entries {
 				var td pbTrialDoc
 				if json.Unmarshal(e.Raw, &td) == nil && td.ID != "" {
@@ -464,18 +467,46 @@ func parsePrismBenchSource(src pbSource, datasetID, fallbackJobID string) (ir.Jo
 		}
 	}
 
-	var records []*ir.TrialRecord
-	var passedCount, failedCount int
+	records := make([]*ir.TrialRecord, len(trialDocs))
+	if len(trialDocs) <= 1 {
+		for i, td := range trialDocs {
+			records[i] = buildPrismBenchTrial(src, datasetID, jobID, td, obsByTrial[td.ID], cmpByTrial[td.ID], dlvByTrial[td.ID])
+		}
+	} else {
+		workers := runtime.GOMAXPROCS(0)
+		if workers < 2 {
+			workers = 2
+		}
+		if workers > len(trialDocs) {
+			workers = len(trialDocs)
+		}
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(trialDocs) {
+						return
+					}
+					td := trialDocs[idx]
+					records[idx] = buildPrismBenchTrial(src, datasetID, jobID, td, obsByTrial[td.ID], cmpByTrial[td.ID], dlvByTrial[td.ID])
+				}
+			}()
+		}
+		wg.Wait()
+	}
 
-	for _, td := range trialDocs {
-		rec := buildPrismBenchTrial(src, datasetID, jobID, td, obsByTrial[td.ID], cmpByTrial[td.ID], dlvByTrial[td.ID])
+	var passedCount, failedCount int
+	for _, rec := range records {
 		switch rec.IR.Summary.DisplayStatus {
 		case ir.StatusPassed:
 			passedCount++
 		case ir.StatusFailed, ir.StatusAbandoned:
 			failedCount++
 		}
-		records = append(records, rec)
 	}
 
 	status := jobDoc.Status
@@ -538,20 +569,23 @@ func buildPrismBenchTrial(
 		}
 	}
 
-	var llmEntries, toolEntries, netEntries []jsonlEntry
+	var llmEntries, toolEntries, netEntries []rawJSONLEntry
 	if len(llmBytes) > 0 {
-		llmEntries, _ = readJSONLines(bytes.NewReader(llmBytes))
+		llmEntries, _ = readJSONLinesRaw(bytes.NewReader(llmBytes))
+		llmBytes = nil
 	}
 	if len(toolBytes) > 0 {
-		toolEntries, _ = readJSONLines(bytes.NewReader(toolBytes))
+		toolEntries, _ = readJSONLinesRaw(bytes.NewReader(toolBytes))
+		toolBytes = nil
 	}
 	if len(netBytes) > 0 {
-		netEntries, _ = readJSONLines(bytes.NewReader(netBytes))
+		netEntries, _ = readJSONLinesRaw(bytes.NewReader(netBytes))
+		netBytes = nil
 	}
 
-	llmEvents := decodeTraceEvents(llmEntries, "llm")
-	toolEvents := decodeTraceEvents(toolEntries, "tool")
-	netEvents := decodeTraceEvents(netEntries, "net")
+	llmEvents, validLLMEntries := decodeTraceEvents(llmEntries, "llm")
+	toolEvents, _ := decodeTraceEvents(toolEntries, "tool")
+	netEvents, _ := decodeTraceEvents(netEntries, "net")
 
 	sourceDesc := llmRel
 	if sourceDesc == "" {
@@ -560,7 +594,7 @@ func buildPrismBenchTrial(
 
 	rec := assemblePrismBenchTrialIR(
 		datasetID, jobID, td, sourceDesc,
-		llmEvents, llmEntries, toolEvents, netEvents,
+		llmEvents, validLLMEntries, toolEvents, netEvents,
 		reward, obs, cmps, dlvs,
 	)
 	if dirSrc, ok := src.(*dirPBSource); ok {
@@ -572,8 +606,9 @@ func buildPrismBenchTrial(
 	return rec
 }
 
-func decodeTraceEvents(entries []jsonlEntry, defaultStream string) []pbTraceEvent {
+func decodeTraceEvents(entries []rawJSONLEntry, defaultStream string) ([]pbTraceEvent, []rawJSONLEntry) {
 	out := make([]pbTraceEvent, 0, len(entries))
+	valid := make([]rawJSONLEntry, 0, len(entries))
 	for _, e := range entries {
 		var ev pbTraceEvent
 		if err := json.Unmarshal(e.Raw, &ev); err != nil {
@@ -583,8 +618,9 @@ func decodeTraceEvents(entries []jsonlEntry, defaultStream string) []pbTraceEven
 			ev.Stream = defaultStream
 		}
 		out = append(out, ev)
+		valid = append(valid, e)
 	}
-	return out
+	return out, valid
 }
 
 func parseStandalonePrismBenchLLMTrace(path, datasetID, jobID string) (*ir.TrialRecord, error) {
@@ -594,11 +630,11 @@ func parseStandalonePrismBenchLLMTrace(path, datasetID, jobID string) (*ir.Trial
 	}
 	defer f.Close()
 
-	entries, err := readJSONLines(f)
+	entries, err := readJSONLinesRaw(f)
 	if err != nil {
 		return nil, err
 	}
-	llmEvents := decodeTraceEvents(entries, "llm")
+	llmEvents, validLLMEntries := decodeTraceEvents(entries, "llm")
 	trialID := sanitizeID(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
 	if len(llmEvents) > 0 && llmEvents[0].TrialID != "" {
 		trialID = llmEvents[0].TrialID
@@ -608,13 +644,13 @@ func parseStandalonePrismBenchLLMTrace(path, datasetID, jobID string) (*ir.Trial
 	dir := filepath.Dir(path)
 	var toolEvents, netEvents []pbTraceEvent
 	if b, err := os.ReadFile(filepath.Join(dir, "tool_trace.jsonl")); err == nil {
-		if es, err := readJSONLines(bytes.NewReader(b)); err == nil {
-			toolEvents = decodeTraceEvents(es, "tool")
+		if es, err := readJSONLinesRaw(bytes.NewReader(b)); err == nil {
+			toolEvents, _ = decodeTraceEvents(es, "tool")
 		}
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "net_trace.jsonl")); err == nil {
-		if es, err := readJSONLines(bytes.NewReader(b)); err == nil {
-			netEvents = decodeTraceEvents(es, "net")
+		if es, err := readJSONLinesRaw(bytes.NewReader(b)); err == nil {
+			netEvents, _ = decodeTraceEvents(es, "net")
 		}
 	}
 	var reward *ir.Reward
@@ -630,7 +666,7 @@ func parseStandalonePrismBenchLLMTrace(path, datasetID, jobID string) (*ir.Trial
 		JobID:  jobID,
 		Status: "completed",
 	}
-	return assemblePrismBenchTrialIR(datasetID, jobID, td, path, llmEvents, entries, toolEvents, netEvents, reward, nil, nil, nil), nil
+	return assemblePrismBenchTrialIR(datasetID, jobID, td, path, llmEvents, validLLMEntries, toolEvents, netEvents, reward, nil, nil, nil), nil
 }
 
 // turnAnchor tracks a response message's timestamp window for aligning tool/net spans.
@@ -659,7 +695,7 @@ func assemblePrismBenchTrialIR(
 	td pbTrialDoc,
 	sourcePath string,
 	llmEvents []pbTraceEvent,
-	llmEntries []jsonlEntry,
+	llmEntries []rawJSONLEntry,
 	toolEvents []pbTraceEvent,
 	netEvents []pbTraceEvent,
 	reward *ir.Reward,
@@ -679,9 +715,9 @@ func assemblePrismBenchTrialIR(
 	var convs []ir.Conversation
 	var chains []*chainState
 
-	var rawRecords []any
+	rawRecords := make([]json.RawMessage, 0, len(llmEntries))
 	for _, e := range llmEntries {
-		rawRecords = append(rawRecords, e.Obj)
+		rawRecords = append(rawRecords, e.Raw)
 	}
 
 	addToolDecls := func(decls []ir.ToolDecl, msgRef string) {
@@ -713,7 +749,7 @@ func assemblePrismBenchTrialIR(
 		if seq == 0 {
 			seq = int64(idx + 1)
 		}
-		var entry jsonlEntry
+		var entry rawJSONLEntry
 		if idx < len(llmEntries) {
 			entry = llmEntries[idx]
 		}
@@ -1705,17 +1741,20 @@ func convertPBRequestMessage(m map[string]any) ir.Message {
 			})
 			allToolResults = false
 		case "tool_call", "tool_use":
-			rawArgs := asString(pm["arguments"])
-			if rawArgs == "" && pm["input"] != nil {
-				b, _ := json.Marshal(pm["input"])
-				rawArgs = string(b)
+			toolName := asString(pm["name"])
+			var toolInput any
+			var toolInputRaw string
+			if rawArgs := asString(pm["arguments"]); rawArgs != "" {
+				toolInput, toolInputRaw = parseToolInputWithRaw(toolName, rawArgs)
+			} else if pm["input"] != nil {
+				toolInput, toolInputRaw = normalizeToolInputWithRaw(toolName, pm["input"])
 			}
 			blocks = append(blocks, ir.ContentBlock{
 				Type:         "tool_use",
 				ToolCallID:   firstNonEmpty(asString(pm["id"]), asString(pm["tool_call_id"])),
-				ToolName:     asString(pm["name"]),
-				ToolInput:    parseToolArguments(rawArgs),
-				ToolInputRaw: rawArgs,
+				ToolName:     toolName,
+				ToolInput:    toolInput,
+				ToolInputRaw: toolInputRaw,
 			})
 			allToolResults = false
 		case "tool_result":
@@ -1781,13 +1820,15 @@ func convertPBResponseMessage(ev pbTraceEvent) ir.Message {
 				if tc == nil {
 					continue
 				}
+				toolName := asString(tc["name"])
 				rawArgs := asString(tc["arguments"])
+				toolInput, toolInputRaw := parseToolInputWithRaw(toolName, rawArgs)
 				blocks = append(blocks, ir.ContentBlock{
 					Type:         "tool_use",
 					ToolCallID:   asString(tc["id"]),
-					ToolName:     asString(tc["name"]),
-					ToolInput:    parseToolArguments(rawArgs),
-					ToolInputRaw: rawArgs,
+					ToolName:     toolName,
+					ToolInput:    toolInput,
+					ToolInputRaw: toolInputRaw,
 				})
 			}
 		}
@@ -1801,12 +1842,13 @@ func convertPBResponseMessage(ev pbTraceEvent) ir.Message {
 		}
 		for _, tc := range ev.ToolCalls {
 			rawArgs := firstNonEmpty(tc.Arguments, tc.ArgumentsPreview)
+			toolInput, toolInputRaw := parseToolInputWithRaw(tc.Name, rawArgs)
 			blocks = append(blocks, ir.ContentBlock{
 				Type:         "tool_use",
 				ToolCallID:   tc.ID,
 				ToolName:     tc.Name,
-				ToolInput:    parseToolArguments(rawArgs),
-				ToolInputRaw: rawArgs,
+				ToolInput:    toolInput,
+				ToolInputRaw: toolInputRaw,
 			})
 		}
 	}

@@ -374,6 +374,7 @@ export function TimelineView({
                   stackId="tok"
                   fill="#10b981"
                   radius={[0, 0, 0, 0]}
+                  isAnimationActive={false}
                 />
                 <Bar
                   yAxisId="tokens"
@@ -382,6 +383,7 @@ export function TimelineView({
                   stackId="tok"
                   fill="#f59e0b"
                   radius={[0, 0, 0, 0]}
+                  isAnimationActive={false}
                 />
                 <Bar
                   yAxisId="tokens"
@@ -389,6 +391,7 @@ export function TimelineView({
                   name="Total Input"
                   fill="rgba(37, 99, 235, 0.25)"
                   radius={[3, 3, 0, 0]}
+                  isAnimationActive={false}
                 />
                 <Line
                   yAxisId="pct"
@@ -397,28 +400,34 @@ export function TimelineView({
                   name="Cache Hit %"
                   stroke="#2563eb"
                   strokeWidth={2.5}
-                  dot={(props) => {
-                    const { cx, cy, payload } = props as {
-                      cx?: number;
-                      cy?: number;
-                      payload?: KVCachePoint;
-                    };
-                    if (cx == null || cy == null || !payload) return <g key="empty" />;
-                    const thrash = payload.is_thrash_drop;
-                    return (
-                      <circle
-                        key={`dot-${payload.turn}`}
-                        cx={cx}
-                        cy={cy}
-                        r={thrash ? 6.5 : 4}
-                        fill={thrash ? '#e11d48' : '#2563eb'}
-                        stroke="#ffffff"
-                        strokeWidth={2}
-                        style={{ cursor: 'pointer' }}
-                        onClick={() => onJumpToMsg(payload.msg_ref)}
-                      />
-                    );
-                  }}
+                  isAnimationActive={false}
+                  activeDot={{ r: 4 }}
+                  dot={
+                    timeline.kv_cache.length > 40
+                      ? false
+                      : (props) => {
+                          const { cx, cy, payload } = props as {
+                            cx?: number;
+                            cy?: number;
+                            payload?: KVCachePoint;
+                          };
+                          if (cx == null || cy == null || !payload) return <g key="empty" />;
+                          const thrash = payload.is_thrash_drop;
+                          return (
+                            <circle
+                              key={`dot-${payload.turn}`}
+                              cx={cx}
+                              cy={cy}
+                              r={thrash ? 6.5 : 4}
+                              fill={thrash ? '#e11d48' : '#2563eb'}
+                              stroke="#ffffff"
+                              strokeWidth={2}
+                              style={{ cursor: 'pointer' }}
+                              onClick={() => onJumpToMsg(payload.msg_ref)}
+                            />
+                          );
+                        }
+                  }
                 />
               </ComposedChart>
             </ResponsiveContainer>

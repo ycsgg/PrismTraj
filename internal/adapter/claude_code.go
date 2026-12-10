@@ -61,9 +61,9 @@ func parseClaudeCodeFile(path, datasetID, jobID string) (*ir.TrialRecord, error)
 		}
 	}
 
-	var rawRecords []any
+	rawRecords := make([]json.RawMessage, 0, len(entries))
 	for _, e := range entries {
-		rawRecords = append(rawRecords, e.Obj)
+		rawRecords = append(rawRecords, json.RawMessage(e.Raw))
 	}
 
 	totalMessages := 0
@@ -498,17 +498,14 @@ func parseAnthropicContentBlocks(raw any) ([]ir.ContentBlock, bool, bool) {
 			})
 			allToolResults = false
 		case "tool_use":
-			var rawArgs string
-			if m["input"] != nil {
-				b, _ := json.Marshal(m["input"])
-				rawArgs = string(b)
-			}
+			toolName := asString(m["name"])
+			toolInput, toolInputRaw := normalizeToolInputWithRaw(toolName, m["input"])
 			blocks = append(blocks, ir.ContentBlock{
 				Type:         "tool_use",
 				ToolCallID:   asString(m["id"]),
-				ToolName:     asString(m["name"]),
-				ToolInput:    m["input"],
-				ToolInputRaw: rawArgs,
+				ToolName:     toolName,
+				ToolInput:    toolInput,
+				ToolInputRaw: toolInputRaw,
 			})
 			allToolResults = false
 		case "tool_result":

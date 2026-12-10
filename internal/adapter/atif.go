@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -99,17 +100,19 @@ func parseATIFFile(path, datasetID, jobID string) (*ir.TrialRecord, error) {
 			toolCalls++
 			name := firstNonEmpty(asString(tc["function_name"]), asString(tc["name"]))
 			callID := firstNonEmpty(asString(tc["tool_call_id"]), asString(tc["id"]))
-			rawArgs := asString(tc["arguments"])
-			if rawArgs == "" && tc["arguments"] != nil {
-				b, _ := json.Marshal(tc["arguments"])
-				rawArgs = string(b)
+			var toolInput any
+			var toolInputRaw string
+			if rawArgs := asString(tc["arguments"]); rawArgs != "" {
+				toolInput, toolInputRaw = parseToolInputWithRaw(name, rawArgs)
+			} else if tc["arguments"] != nil {
+				toolInput, toolInputRaw = normalizeToolInputWithRaw(name, tc["arguments"])
 			}
 			blocks = append(blocks, ir.ContentBlock{
 				Type:         "tool_use",
 				ToolCallID:   callID,
 				ToolName:     name,
-				ToolInput:    parseToolArguments(rawArgs),
-				ToolInputRaw: rawArgs,
+				ToolInput:    toolInput,
+				ToolInputRaw: toolInputRaw,
 			})
 		}
 		if obs := asMap(sm["observation"]); obs != nil {
@@ -327,7 +330,7 @@ func parseATIFFile(path, datasetID, jobID string) (*ir.TrialRecord, error) {
 	return &ir.TrialRecord{
 		IR:         trialIR,
 		RawSpans:   rawSpans,
-		RawRecords: []any{doc},
+		RawRecords: []json.RawMessage{json.RawMessage(bytes.TrimSpace(data))},
 		RawFile:    path,
 	}, nil
 }

@@ -56,7 +56,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	s.mux.ServeHTTP(w, r)
+	serveWithGzip(w, r, s.mux)
 }
 
 func (s *Server) registerRoutes() {
@@ -275,6 +275,17 @@ func (s *Server) writeExportResponse(w http.ResponseWriter, r *http.Request, bas
 
 func (s *Server) handleTrialIR(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if r.Method != http.MethodHead && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		gzBytes, ok, err := s.mgr.GetGzippedIR(id)
+		if !ok {
+			writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", id))
+			return
+		}
+		if err == nil {
+			writeGzippedJSON(w, gzBytes)
+			return
+		}
+	}
 	rec, ok := s.mgr.GetTrial(id)
 	if !ok {
 		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", id))
@@ -285,6 +296,17 @@ func (s *Server) handleTrialIR(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTrialChanges(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if r.Method != http.MethodHead && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		gzBytes, ok, err := s.mgr.GetGzippedChanges(id)
+		if !ok {
+			writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", id))
+			return
+		}
+		if err == nil {
+			writeGzippedJSON(w, gzBytes)
+			return
+		}
+	}
 	rep, ok := s.mgr.GetChanges(id)
 	if !ok {
 		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", id))
@@ -295,6 +317,17 @@ func (s *Server) handleTrialChanges(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTrialTimeline(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if r.Method != http.MethodHead && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		gzBytes, ok, err := s.mgr.GetGzippedTimeline(id)
+		if !ok {
+			writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", id))
+			return
+		}
+		if err == nil {
+			writeGzippedJSON(w, gzBytes)
+			return
+		}
+	}
 	tl, ok := s.mgr.GetTimeline(id)
 	if !ok {
 		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", id))
@@ -347,7 +380,7 @@ func (s *Server) handleTrialRaw(w http.ResponseWriter, r *http.Request) {
 	}
 	records := rec.RawRecords
 	if records == nil {
-		records = []any{}
+		records = []json.RawMessage{}
 	}
 	total := len(records)
 
@@ -423,6 +456,17 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeGzippedJSON(w http.ResponseWriter, gzBytes []byte) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Encoding", "gzip")
+	w.Header().Set("Content-Length", strconv.Itoa(len(gzBytes)))
+	if !hasVaryAcceptEncoding(w.Header().Values("Vary")) {
+		w.Header().Add("Vary", "Accept-Encoding")
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(gzBytes)
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {

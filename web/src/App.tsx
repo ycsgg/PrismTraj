@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   MessageSquareText,
   FileDiff,
@@ -8,6 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Database,
+  Loader2,
   X,
 } from 'lucide-react';
 import { apiClient } from './api/client';
@@ -43,15 +44,29 @@ import {
 import { TopBar } from './components/TopBar';
 import { LeftSidebar } from './components/LeftSidebar';
 import { TraceView } from './components/TraceView';
-import { ChangesView } from './components/ChangesView';
 import { RightSummaryPanel } from './components/RightSummaryPanel';
-import { TimelineView } from './components/TimelineView';
 import { RawJsonContent, RawJsonModal } from './components/RawJsonModal';
 import { DatasetModal } from './components/DatasetModal';
-import { AnalyticsView } from './components/AnalyticsView';
-import { FunnelView } from './components/FunnelView';
-import { CompareView } from './components/CompareView';
-import { SearchView } from './components/SearchView';
+
+// Code-split heavy non-default views so initial load on Trace tab skips vendor-charts (Recharts/D3)
+const ChangesView = lazy(() =>
+  import('./components/ChangesView').then((m) => ({ default: m.ChangesView }))
+);
+const TimelineView = lazy(() =>
+  import('./components/TimelineView').then((m) => ({ default: m.TimelineView }))
+);
+const AnalyticsView = lazy(() =>
+  import('./components/AnalyticsView').then((m) => ({ default: m.AnalyticsView }))
+);
+const FunnelView = lazy(() =>
+  import('./components/FunnelView').then((m) => ({ default: m.FunnelView }))
+);
+const CompareView = lazy(() =>
+  import('./components/CompareView').then((m) => ({ default: m.CompareView }))
+);
+const SearchView = lazy(() =>
+  import('./components/SearchView').then((m) => ({ default: m.SearchView }))
+);
 
 function readInitialUrlState() {
   const p = new URLSearchParams(window.location.search);
@@ -158,6 +173,8 @@ function PrismTrajApp() {
   const [selectedRef, setSelectedRef] = useState<string | null>(initialUrl.current.at);
   const [jumpTargetRef, setJumpTargetRef] = useState<string | null>(null);
   const [pinnedTarget, setPinnedTarget] = useState<PinnedTarget | null>(null);
+  const pinnedTargetRef = useRef<PinnedTarget | null>(pinnedTarget);
+  pinnedTargetRef.current = pinnedTarget;
 
   // Panels & Modals
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -292,11 +309,12 @@ function PrismTrajApp() {
             setSelectedRef(firstRef);
           }
           pendingJumpRef.current = null;
-        } else if (pinnedTarget) {
+        } else if (pinnedTargetRef.current) {
+          const activePin = pinnedTargetRef.current;
           const targetConv =
-            irData.conversations.find((c) => c.id === pinnedTarget.conv_id) ?? mainConv;
+            irData.conversations.find((c) => c.id === activePin.conv_id) ?? mainConv;
           const convMsgs = targetConv?.segments.flatMap((s) => s.messages) ?? [];
-          const match = convMsgs.find((m) => m.msg_idx === pinnedTarget.msg_idx);
+          const match = convMsgs.find((m) => m.msg_idx === activePin.msg_idx);
           if (targetConv) setActiveConvId(targetConv.id);
           if (match) {
             setExpandedRefs(new Set([match.ref]));
@@ -308,13 +326,16 @@ function PrismTrajApp() {
             setSelectedRef(null);
           }
         } else if (initialUrl.current.at && initialUrl.current.trial === activeTrialId) {
+          const deepLinkRef = initialUrl.current.at;
           const targetConv =
             (initialUrl.current.conv &&
               irData.conversations.find((c) => c.id === initialUrl.current.conv)) ||
             mainConv;
           if (targetConv) setActiveConvId(targetConv.id);
-          setExpandedRefs(new Set([initialUrl.current.at]));
-          setSelectedRef(initialUrl.current.at);
+          setExpandedRefs(new Set([deepLinkRef]));
+          setSelectedRef(deepLinkRef);
+          setJumpTargetRef(deepLinkRef);
+          setTimeout(() => setJumpTargetRef(null), 950);
           initialUrl.current.at = null;
         } else {
           if (mainConv) setActiveConvId(mainConv.id);
@@ -338,7 +359,7 @@ function PrismTrajApp() {
     return () => {
       cancelled = true;
     };
-  }, [activeTrialId, pinnedTarget, reloadTick]);
+  }, [activeTrialId, reloadTick]);
 
   // Load active trial Code Changes lazily (non-blocking for fast Trace rendering)
   useEffect(() => {
@@ -692,20 +713,59 @@ function PrismTrajApp() {
     [activeDatasetId, refreshDatasets]
   );
 
-  const handleTogglePin = (msg: Message) => {
+  const handleTogglePin = useCallback((msg: Message) => {
     setPinnedTarget((cur) => {
       if (cur && cur.conv_id === msg.conv_id && cur.msg_idx === msg.msg_idx) {
         return null;
       }
       return { conv_id: msg.conv_id, msg_idx: msg.msg_idx };
     });
-  };
+  }, []);
+
+  const handleOpenRawFromRow = useCallback((seq?: number) => {
+    setRawModalOverride(null);
+    setRawFocusSeq(seq ?? null);
+    setRawModalOpen(true);
+  }, []);
+
+  const handleSelectConvFromTrace = useCallback(
+    (convId: string, jumpRef?: string) => {
+      setActiveConvId(convId);
+      if (jumpRef) jumpToMessageRef(jumpRef, convId);
+    },
+    [jumpToMessageRef]
+  );
+
+  const handleSelectConvFromRight = useCallback((convId: string) => {
+    setActiveConvId(convId);
+    setActiveTab('trace');
+  }, []);
+
+  const handleOpenFileChangeFromRight = useCallback((path: string) => {
+    setFocusChangePath(path);
+    setActiveTab('changes');
+  }, []);
+
+  const handleOpenChangesTab = useCallback(() => {
+    setActiveTab('changes');
+  }, []);
+
+  const handleSelectTrialFromSidebar = useCallback((id: string) => {
+    setActiveTrialId(id);
+  }, []);
 
   const trialIndex = useMemo(() => {
     const order = filteredTrialIds.length > 0 ? filteredTrialIds : trials.map((x) => x.id);
     if (!activeTrialId) return { pos: 0, total: order.length };
     return { pos: order.indexOf(activeTrialId) + 1, total: order.length };
   }, [filteredTrialIds, trials, activeTrialId]);
+
+  const lazyViewFallback = (
+    <div className="flex-1 h-full flex items-center justify-center gap-2 p-8 text-[12.5px] text-[var(--pt-text-muted)]">
+      <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
+      <span>{t('loading')}</span>
+    </div>
+  );
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--pt-bg)] text-[var(--pt-text)]">
@@ -747,47 +807,53 @@ function PrismTrajApp() {
 
       {/* Main Content Area: Workspace | Search | Analytics | Side-by-Side Compare */}
       {viewMode === 'compare' && compareContext ? (
-        <CompareView
-          trialIdA={compareContext.trialIdA}
-          trialIdB={compareContext.trialIdB}
-          labelA={compareContext.labelA}
-          labelB={compareContext.labelB}
-          pair={compareContext.pair}
-          reloadToken={reloadTick}
-          onBackToAB={() => {
-            setAnalyticsSubTab('ab');
-            setViewMode('analytics');
-          }}
-          onOpenSingleTrial={(tid) => void handleOpenTrialInWorkspace(tid)}
-          onOpenRawForTrial={(tid, seq) => void handleOpenRawForTrial(tid, seq)}
-        />
+        <Suspense fallback={lazyViewFallback}>
+          <CompareView
+            trialIdA={compareContext.trialIdA}
+            trialIdB={compareContext.trialIdB}
+            labelA={compareContext.labelA}
+            labelB={compareContext.labelB}
+            pair={compareContext.pair}
+            reloadToken={reloadTick}
+            onBackToAB={() => {
+              setAnalyticsSubTab('ab');
+              setViewMode('analytics');
+            }}
+            onOpenSingleTrial={(tid) => void handleOpenTrialInWorkspace(tid)}
+            onOpenRawForTrial={(tid, seq) => void handleOpenRawForTrial(tid, seq)}
+          />
+        </Suspense>
       ) : viewMode === 'search' ? (
-        <SearchView
-          datasets={datasets}
-          activeDatasetId={activeDatasetId}
-          reloadToken={reloadTick}
-          initialQuery={searchQuery}
-          initialPreset={searchPreset}
-          focusTick={searchFocusTick}
-          onQueryChange={setSearchQuery}
-          onOpenHit={handleOpenSearchHit}
-          onOpenTrial={(tid, dsId) => void handleOpenTrialInWorkspace(tid, dsId)}
-        />
+        <Suspense fallback={lazyViewFallback}>
+          <SearchView
+            datasets={datasets}
+            activeDatasetId={activeDatasetId}
+            reloadToken={reloadTick}
+            initialQuery={searchQuery}
+            initialPreset={searchPreset}
+            focusTick={searchFocusTick}
+            onQueryChange={setSearchQuery}
+            onOpenHit={handleOpenSearchHit}
+            onOpenTrial={(tid, dsId) => void handleOpenTrialInWorkspace(tid, dsId)}
+          />
+        </Suspense>
       ) : viewMode === 'analytics' ? (
-        <AnalyticsView
-          datasets={datasets}
-          activeDatasetId={activeDatasetId}
-          reloadToken={reloadTick}
-          subTab={analyticsSubTab}
-          onSubTabChange={setAnalyticsSubTab}
-          groupA={abGroupA}
-          groupB={abGroupB}
-          onGroupAChange={setAbGroupA}
-          onGroupBChange={setAbGroupB}
-          onOpenTrial={(tid) => void handleOpenTrialInWorkspace(tid)}
-          onOpenCompare={handleOpenComparePair}
-          onOpenSearchPreset={handleOpenSearchPreset}
-        />
+        <Suspense fallback={lazyViewFallback}>
+          <AnalyticsView
+            datasets={datasets}
+            activeDatasetId={activeDatasetId}
+            reloadToken={reloadTick}
+            subTab={analyticsSubTab}
+            onSubTabChange={setAnalyticsSubTab}
+            groupA={abGroupA}
+            groupB={abGroupB}
+            onGroupAChange={setAbGroupA}
+            onGroupBChange={setAbGroupB}
+            onOpenTrial={(tid) => void handleOpenTrialInWorkspace(tid)}
+            onOpenCompare={handleOpenComparePair}
+            onOpenSearchPreset={handleOpenSearchPreset}
+          />
+        </Suspense>
       ) : (
         <div className="flex-1 flex min-h-0 overflow-hidden">
         {sidebarOpen && (
@@ -797,7 +863,7 @@ function PrismTrajApp() {
             activeTrialId={activeTrialId}
             width={sidebarWidth}
             onWidthChange={setSidebarWidth}
-            onSelectTrial={(id) => setActiveTrialId(id)}
+            onSelectTrial={handleSelectTrialFromSidebar}
             onFilteredTrialsChange={setFilteredTrialIds}
           />
         )}
@@ -1015,10 +1081,7 @@ function PrismTrajApp() {
                     <TraceView
                       ir={ir}
                       activeConvId={activeConvId}
-                      onSelectConv={(convId, jumpRef) => {
-                        setActiveConvId(convId);
-                        if (jumpRef) jumpToMessageRef(jumpRef, convId);
-                      }}
+                      onSelectConv={handleSelectConvFromTrace}
                       expandedRefs={expandedRefs}
                       selectedRef={selectedRef}
                       jumpTargetRef={jumpTargetRef}
@@ -1032,49 +1095,51 @@ function PrismTrajApp() {
                       onCollapseAll={() => setExpandedRefs(new Set())}
                       onTogglePin={handleTogglePin}
                       onClearPin={() => setPinnedTarget(null)}
-                      onOpenRaw={(seq) => {
-                        setRawModalOverride(null);
-                        setRawFocusSeq(seq ?? null);
-                        setRawModalOpen(true);
-                      }}
+                      onOpenRaw={handleOpenRawFromRow}
                       onJumpToRef={jumpToMessageRef}
                     />
                   )}
 
                   {activeTab === 'changes' && (
-                    <ChangesView
-                      changes={changes}
-                      loading={loadingChanges}
-                      focusPath={focusChangePath}
-                      onFocusPathHandled={() => setFocusChangePath(null)}
-                      onJumpToMsg={(ref, convId) => jumpToMessageRef(ref, convId)}
-                    />
+                    <Suspense fallback={lazyViewFallback}>
+                      <ChangesView
+                        changes={changes}
+                        loading={loadingChanges}
+                        focusPath={focusChangePath}
+                        onFocusPathHandled={() => setFocusChangePath(null)}
+                        onJumpToMsg={(ref, convId) => jumpToMessageRef(ref, convId)}
+                      />
+                    </Suspense>
                   )}
 
                   {activeTab === 'timeline' && (
-                    <TimelineView
-                      timeline={timeline}
-                      onJumpToMsg={(ref) => jumpToMessageRef(ref)}
-                      onExportPerfetto={() => {
-                        if (activeTrialId) {
-                          void apiClient.downloadPerfettoTrace(activeTrialId);
-                        }
-                      }}
-                    />
+                    <Suspense fallback={lazyViewFallback}>
+                      <TimelineView
+                        timeline={timeline}
+                        onJumpToMsg={(ref) => jumpToMessageRef(ref)}
+                        onExportPerfetto={() => {
+                          if (activeTrialId) {
+                            void apiClient.downloadPerfettoTrace(activeTrialId);
+                          }
+                        }}
+                      />
+                    </Suspense>
                   )}
 
                   {activeTab === 'funnel' && (
                     <div className="h-full overflow-y-auto p-4">
                       <div className="max-w-[1440px] mx-auto">
-                        <FunnelView
-                          datasets={datasets}
-                          activeDatasetId={activeDatasetId}
-                          trialId={ir.summary.id}
-                          reloadToken={reloadTick}
-                          onOpenTrial={(tid) => void handleOpenTrialInWorkspace(tid)}
-                          onJumpToMsg={(ref, convId) => jumpToMessageRef(ref, convId)}
-                          onOpenSearchPreset={handleOpenSearchPreset}
-                        />
+                        <Suspense fallback={lazyViewFallback}>
+                          <FunnelView
+                            datasets={datasets}
+                            activeDatasetId={activeDatasetId}
+                            trialId={ir.summary.id}
+                            reloadToken={reloadTick}
+                            onOpenTrial={(tid) => void handleOpenTrialInWorkspace(tid)}
+                            onJumpToMsg={(ref, convId) => jumpToMessageRef(ref, convId)}
+                            onOpenSearchPreset={handleOpenSearchPreset}
+                          />
+                        </Suspense>
                       </div>
                     </div>
                   )}
@@ -1091,16 +1156,10 @@ function PrismTrajApp() {
                       ir={ir}
                       changes={changes}
                       activeConvId={activeConvId}
-                      onJumpToMsg={(ref, convId) => jumpToMessageRef(ref, convId)}
-                      onSelectConv={(convId) => {
-                        setActiveConvId(convId);
-                        setActiveTab('trace');
-                      }}
-                      onOpenFileChange={(path) => {
-                        setFocusChangePath(path);
-                        setActiveTab('changes');
-                      }}
-                      onOpenChangesTab={() => setActiveTab('changes')}
+                      onJumpToMsg={jumpToMessageRef}
+                      onSelectConv={handleSelectConvFromRight}
+                      onOpenFileChange={handleOpenFileChangeFromRight}
+                      onOpenChangesTab={handleOpenChangesTab}
                     />
                   </div>
                 )}

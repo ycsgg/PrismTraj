@@ -332,6 +332,8 @@ interface CompareTracePaneProps {
   onOpenRaw: (seq?: number) => void;
 }
 
+const EMPTY_COMPARE_DIAGS: Diagnostic[] = [];
+
 function CompareTracePane({
   side,
   label,
@@ -358,7 +360,18 @@ function CompareTracePane({
     return initial;
   });
 
-  const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const listRef = useRef<HTMLDivElement>(null);
+
+  const scrollToRef = useCallback((ref: string) => {
+    if (!listRef.current) return;
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(ref)
+        : ref.replace(/["\\]/g, '\\$&');
+    listRef.current
+      .querySelector<HTMLDivElement>(`[data-msg-ref="${escaped}"]`)
+      ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, []);
 
   // Reset when trial changes
   useEffect(() => {
@@ -391,14 +404,14 @@ function CompareTracePane({
     setSelectedRef(targetRef);
     setJumpTargetRef(targetRef);
     const scrollTimer = setTimeout(() => {
-      rowRefs.current[targetRef]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      scrollToRef(targetRef);
     }, 40);
     const clearTimer = setTimeout(() => setJumpTargetRef(null), 950);
     return () => {
       clearTimeout(scrollTimer);
       clearTimeout(clearTimer);
     };
-  }, [jumpSignal, ir.conversations, activeConvId]);
+  }, [jumpSignal, ir.conversations, activeConvId, scrollToRef]);
 
   const activeConv: Conversation | undefined =
     ir.conversations.find((c) => c.id === activeConvId) ?? ir.conversations[0];
@@ -441,19 +454,38 @@ function CompareTracePane({
     });
   }, []);
 
-  const jumpToRef = useCallback((ref: string) => {
-    setExpandedRefs((prev) => {
-      const next = new Set(prev);
-      next.add(ref);
-      return next;
-    });
-    setSelectedRef(ref);
-    setJumpTargetRef(ref);
-    setTimeout(() => {
-      rowRefs.current[ref]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }, 30);
-    setTimeout(() => setJumpTargetRef(null), 950);
+  const noopPin = useCallback(() => {
+    // Cross-trial pin is specific to single-trace workspace
   }, []);
+
+  const handleJumpSubagent = useCallback(
+    (subId?: string) => {
+      if (subId && ir.conversations.some((c) => c.id === subId)) {
+        setActiveConvId(subId);
+      } else {
+        const firstSub = ir.conversations.find((c) => !c.is_main);
+        if (firstSub) setActiveConvId(firstSub.id);
+      }
+    },
+    [ir.conversations]
+  );
+
+  const jumpToRef = useCallback(
+    (ref: string) => {
+      setExpandedRefs((prev) => {
+        const next = new Set(prev);
+        next.add(ref);
+        return next;
+      });
+      setSelectedRef(ref);
+      setJumpTargetRef(ref);
+      setTimeout(() => {
+        scrollToRef(ref);
+      }, 30);
+      setTimeout(() => setJumpTargetRef(null), 950);
+    },
+    [scrollToRef]
+  );
 
   const st = getStatusClasses(ir.summary.display_status);
   const isA = side === 'A';
@@ -569,7 +601,7 @@ function CompareTracePane({
       </div>
 
       {/* Scrollable Messages List */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+      <div ref={listRef} className="flex-1 overflow-y-auto p-3 space-y-2.5">
         {activeConv?.segments.map((seg) => (
           <div key={seg.index} className="space-y-2">
             {seg.index > 0 && (
@@ -596,25 +628,13 @@ function CompareTracePane({
                   selected={selectedRef === msg.ref}
                   isPinned={false}
                   isJumpTarget={jumpTargetRef === msg.ref}
-                  diagnostics={diagsByRef[msg.ref] ?? []}
+                  diagnostics={diagsByRef[msg.ref] ?? EMPTY_COMPARE_DIAGS}
                   toolCallToMsgRef={toolCallToMsgRef}
-                  onToggleExpand={() => toggleExpand(msg.ref)}
-                  onTogglePin={() => {
-                    // Cross-trial pin is specific to single-trace workspace
-                  }}
+                  onToggleExpand={toggleExpand}
+                  onTogglePin={noopPin}
                   onOpenRaw={onOpenRaw}
                   onJumpToMsg={jumpToRef}
-                  onJumpSubagent={(subId) => {
-                    if (subId && ir.conversations.some((c) => c.id === subId)) {
-                      setActiveConvId(subId);
-                    } else {
-                      const firstSub = ir.conversations.find((c) => !c.is_main);
-                      if (firstSub) setActiveConvId(firstSub.id);
-                    }
-                  }}
-                  rowRef={(el) => {
-                    rowRefs.current[msg.ref] = el;
-                  }}
+                  onJumpSubagent={handleJumpSubagent}
                 />
               );
 

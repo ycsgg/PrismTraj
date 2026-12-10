@@ -27,6 +27,13 @@ type jsonlEntry struct {
 	Obj    map[string]any
 }
 
+type rawJSONLEntry struct {
+	Line   int
+	Offset int64
+	Length int64
+	Raw    json.RawMessage
+}
+
 // readJSONLines streams arbitrarily long JSONL lines without hitting bufio.Scanner limits.
 func readJSONLines(r io.Reader) ([]jsonlEntry, error) {
 	br := bufio.NewReaderSize(r, 256*1024)
@@ -43,16 +50,48 @@ func readJSONLines(r io.Reader) ([]jsonlEntry, error) {
 			if len(trimmed) > 0 {
 				var obj map[string]any
 				if err := json.Unmarshal(trimmed, &obj); err == nil && obj != nil {
-					cp := make([]byte, len(trimmed))
-					copy(cp, trimmed)
 					entries = append(entries, jsonlEntry{
 						Line:   lineNum,
 						Offset: offset,
 						Length: int64(len(trimmed)),
-						Raw:    cp,
+						Raw:    trimmed,
 						Obj:    obj,
 					})
 				}
+			}
+			offset += lineLen
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return entries, readErr
+		}
+	}
+	return entries, nil
+}
+
+// readJSONLinesRaw splits arbitrarily long JSONL lines without unmarshaling into map[string]any.
+// Callers decode e.Raw directly into target structs so each line is unmarshaled only once.
+func readJSONLinesRaw(r io.Reader) ([]rawJSONLEntry, error) {
+	br := bufio.NewReaderSize(r, 256*1024)
+	var entries []rawJSONLEntry
+	var offset int64
+	lineNum := 0
+
+	for {
+		raw, readErr := br.ReadBytes('\n')
+		lineLen := int64(len(raw))
+		if lineLen > 0 {
+			lineNum++
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) > 0 {
+				entries = append(entries, rawJSONLEntry{
+					Line:   lineNum,
+					Offset: offset,
+					Length: int64(len(trimmed)),
+					Raw:    json.RawMessage(trimmed),
+				})
 			}
 			offset += lineLen
 		}
@@ -211,6 +250,41 @@ func parseToolArguments(raw string) any {
 		return parsed
 	}
 	return raw
+}
+
+// parseToolInputWithRaw parses rawArgs JSON into a structured ToolInput value and omits
+// duplicate ToolInputRaw when JSON parsing succeeds into a non-nil value and the tool is
+// not apply_patch. Malformed JSON, nil values, and apply_patch preserve ToolInputRaw.
+func parseToolInputWithRaw(toolName, rawArgs string) (any, string) {
+	trimmed := strings.TrimSpace(rawArgs)
+	if trimmed == "" {
+		return nil, ""
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+		if parsed != nil && !strings.EqualFold(toolName, "apply_patch") {
+			return parsed, ""
+		}
+		return parsed, rawArgs
+	}
+	return trimmed, rawArgs
+}
+
+// normalizeToolInputWithRaw handles already-parsed tool input values (e.g. Anthropic blocks)
+// without re-marshaling a duplicate ToolInputRaw unless toolName is apply_patch.
+func normalizeToolInputWithRaw(toolName string, input any) (any, string) {
+	if input == nil {
+		return nil, ""
+	}
+	if strings.EqualFold(toolName, "apply_patch") {
+		if s, ok := input.(string); ok {
+			return input, s
+		}
+		if b, err := json.Marshal(input); err == nil {
+			return input, string(b)
+		}
+	}
+	return input, ""
 }
 
 func summarizeMessage(m *ir.Message) string {

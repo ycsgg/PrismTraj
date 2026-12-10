@@ -687,6 +687,7 @@ export function FunnelView({
                             fill="#2563eb"
                             radius={[0, 0, 0, 0]}
                             barSize={16}
+                            isAnimationActive={false}
                           />
                           <Bar
                             dataKey="errors"
@@ -694,6 +695,7 @@ export function FunnelView({
                             fill="#f43f5e"
                             radius={[0, 4, 4, 0]}
                             barSize={16}
+                            isAnimationActive={false}
                           />
                         </BarChart>
                       </ResponsiveContainer>

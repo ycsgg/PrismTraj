@@ -259,3 +259,136 @@ func TestSearchFullTextAndCJK(t *testing.T) {
 		t.Fatalf("unexpected remaining tools: %v", res.AvailableTools)
 	}
 }
+
+func TestSearchPackedASCII3GramAndCJKAndSignatureExclusion(t *testing.T) {
+	eng := NewEngine()
+	rec := &ir.TrialRecord{
+		IR: &ir.TrialIR{
+			Summary: ir.TrialSummary{
+				ID:            "t_ascii_cjk",
+				DatasetID:     "ds_1",
+				JobID:         "job_1",
+				TaskID:        "task_1",
+				Name:          "mixed-test",
+				DisplayStatus: ir.StatusPassed,
+			},
+			Conversations: []ir.Conversation{
+				{
+					ID:     "main",
+					Title:  "Main Conversation",
+					IsMain: true,
+					Segments: []ir.Segment{
+						{
+							Index: 0,
+							Messages: []ir.Message{
+								{
+									Ref:    "m/0/0",
+									ConvID: "main",
+									Turn:   1,
+									Seq:    1,
+									Role:   "assistant",
+									Blocks: []ir.ContentBlock{
+										{
+											Type:      "thinking",
+											Text:      "检查 HTTP2_FRAME 处理器和 内存泄漏 问题",
+											Signature: "SECRET_CRYPTO_SIGNATURE_XYZ987654",
+										},
+										{
+											Type:      "tool_use",
+											ToolName:  "Bash",
+											ToolInput: map[string]any{"command": "grep -rn 'ab' ./src/tx_pool.go"},
+										},
+									},
+								},
+								{
+									Ref:    "m/0/1",
+									ConvID: "main",
+									Turn:   1,
+									Seq:    2,
+									Role:   "tool",
+									Blocks: []ir.ContentBlock{
+										{
+											Type:     "tool_result",
+											ToolName: "Bash",
+											Content:  "src/tx_pool.go:42: func AcquireSlot() error",
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	eng.IndexTrial(rec)
+
+	// Verify ASCII 3-grams are stored in asciiPostings and CJK tokens in postings.
+	eng.mu.RLock()
+	asciiCount := len(eng.asciiPostings)
+	cjkCount := len(eng.postings)
+	eng.mu.RUnlock()
+	if asciiCount == 0 {
+		t.Fatalf("expected non-empty asciiPostings")
+	}
+	if cjkCount == 0 {
+		t.Fatalf("expected non-empty CJK postings")
+	}
+
+	// 1. Mixed ASCII + CJK query
+	res, err := eng.Search(SearchRequest{Query: "http2_frame 内存泄漏"})
+	if err != nil {
+		t.Fatalf("mixed search failed: %v", err)
+	}
+	if res.TotalHits != 1 || res.Hits[0].BlockType != "thinking" {
+		t.Fatalf("expected 1 thinking hit for mixed ASCII+CJK query, got %+v", res.Hits)
+	}
+
+	// 2. Short 2-char ASCII term (< 3 chars) still matches via fallback scan
+	res, err = eng.Search(SearchRequest{Query: "ab"})
+	if err != nil {
+		t.Fatalf("short ASCII search failed: %v", err)
+	}
+	if res.TotalHits != 1 || res.Hits[0].BlockType != "tool_use" {
+		t.Fatalf("expected 1 tool_use hit for 2-char query 'ab', got %+v", res.Hits)
+	}
+
+	// 3. Tool input indexed cleanly even when ToolInputRaw is omitted
+	res, err = eng.Search(SearchRequest{Query: "tx_pool.go"})
+	if err != nil {
+		t.Fatalf("tool_use search failed: %v", err)
+	}
+	if res.TotalHits != 2 {
+		t.Fatalf("expected 2 hits (tool_use + tool_result) for tx_pool.go, got %d", res.TotalHits)
+	}
+
+	// 4. Case-sensitive ASCII search
+	res, err = eng.Search(SearchRequest{Query: "AcquireSlot", CaseSensitive: true})
+	if err != nil || res.TotalHits != 1 {
+		t.Fatalf("expected 1 case-sensitive hit for AcquireSlot, got err=%v hits=%d", err, res.TotalHits)
+	}
+	res, err = eng.Search(SearchRequest{Query: "acquireslot", CaseSensitive: true})
+	if err != nil || res.TotalHits != 0 {
+		t.Fatalf("expected 0 case-sensitive hits for lowercase acquireslot, got err=%v hits=%d", err, res.TotalHits)
+	}
+
+	// 5. Thinking cryptographic Signature MUST NOT be indexed
+	res, err = eng.Search(SearchRequest{Query: "SECRET_CRYPTO_SIGNATURE_XYZ987654"})
+	if err != nil {
+		t.Fatalf("signature search failed: %v", err)
+	}
+	if res.TotalHits != 0 {
+		t.Fatalf("expected thinking Signature NOT to be indexed, got %d hits", res.TotalHits)
+	}
+
+	// 6. RemoveTrial cleans both asciiPostings and postings completely
+	eng.RemoveTrial("t_ascii_cjk")
+	eng.mu.RLock()
+	remASCII := len(eng.asciiPostings)
+	remCJK := len(eng.postings)
+	eng.mu.RUnlock()
+	if remASCII != 0 || remCJK != 0 {
+		t.Fatalf("expected empty postings after RemoveTrial, got ascii=%d cjk=%d", remASCII, remCJK)
+	}
+}

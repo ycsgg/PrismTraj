@@ -33,7 +33,7 @@ interface LeftSidebarProps {
   onFilteredTrialsChange?: (ids: string[]) => void;
 }
 
-export function LeftSidebar({
+export const LeftSidebar = React.memo(function LeftSidebar({
   trials,
   tree,
   activeTrialId,
@@ -295,7 +295,7 @@ export function LeftSidebar({
       />
     </aside>
   );
-}
+});
 
 function TreeNodeView({
   node,

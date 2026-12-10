@@ -7,8 +7,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prismtraj/prismtraj/internal/ir"
@@ -290,27 +293,68 @@ func loadGenericDir(dir, datasetID string, sourceKind ir.SourceKind, label strin
 	}
 	sort.Strings(files)
 
-	var trials []*ir.TrialRecord
-	formatCounts := map[ir.FormatKind]int{}
-	for _, fpath := range files {
-		fmtKind, err := detectFileFormat(fpath)
-		if err != nil {
-			continue
+	type fileLoadResult struct {
+		format ir.FormatKind
+		trials []*ir.TrialRecord
+	}
+	loaded := make([]fileLoadResult, len(files))
+	loadOne := func(idx int) {
+		fpath := files[idx]
+		if _, err := detectFileFormat(fpath); err != nil {
+			return
 		}
 		sub, err := loadSingleFile(fpath, datasetID, ir.SourceFile, filepath.Base(fpath))
 		if err != nil || len(sub.Trials) == 0 {
-			continue
+			return
 		}
-		formatCounts[sub.Summary.Format] += len(sub.Trials)
 		for _, tr := range sub.Trials {
 			rel, _ := filepath.Rel(dir, fpath)
 			if rel != "" {
 				tr.IR.Summary.SourcePath = rel
 			}
 			tr.IR.Summary.DatasetID = datasetID
-			trials = append(trials, tr)
 		}
-		_ = fmtKind
+		loaded[idx] = fileLoadResult{format: sub.Summary.Format, trials: sub.Trials}
+	}
+
+	if len(files) <= 1 {
+		for i := range files {
+			loadOne(i)
+		}
+	} else {
+		workers := runtime.GOMAXPROCS(0)
+		if workers < 2 {
+			workers = 2
+		}
+		if workers > len(files) {
+			workers = len(files)
+		}
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(files) {
+						return
+					}
+					loadOne(idx)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	var trials []*ir.TrialRecord
+	formatCounts := map[ir.FormatKind]int{}
+	for _, res := range loaded {
+		if len(res.trials) == 0 {
+			continue
+		}
+		formatCounts[res.format] += len(res.trials)
+		trials = append(trials, res.trials...)
 	}
 
 	dominant := ir.FormatGenericJSONL

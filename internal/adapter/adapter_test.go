@@ -444,3 +444,50 @@ func joinLines(ss []string) string {
 	}
 	return b.String()
 }
+
+func TestToolInputRawDedupeAndRawRecordsValidJSON(t *testing.T) {
+	dir := t.TempDir()
+	tracePath := filepath.Join(dir, "llm_trace.jsonl")
+	lines := []string{
+		`not valid json line that should be skipped`,
+		`{"seq":1,"ts":"2026-12-09T10:00:00Z","trial_id":"tr_raw_test","stream":"llm","turn":1,"model":"m1","duration_ms":100,"request":{"messages":[{"role":"user","parts":[{"type":"text","text":"run tools"}]}]},"response":{"tool_calls":[{"id":"c1","name":"Bash","arguments":"{\"command\":\"echo hi\"}"},{"id":"c2","name":"apply_patch","arguments":"{\"patch\":\"*** Begin Patch\\n*** End Patch\"}"},{"id":"c3","name":"Bash","arguments":"{\"cmd\": broken"}]}}`,
+	}
+	if err := os.WriteFile(tracePath, []byte(joinLines(lines)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	bundle, err := LoadPath(tracePath, "", "")
+	if err != nil {
+		t.Fatalf("LoadPath failed: %v", err)
+	}
+	rec := bundle.Trials[0]
+	if len(rec.RawRecords) != 1 {
+		t.Fatalf("expected 1 valid RawRecord (invalid JSON line skipped), got %d", len(rec.RawRecords))
+	}
+	if _, err := json.Marshal(rec.RawRecords); err != nil {
+		t.Fatalf("RawRecords failed json.Marshal: %v", err)
+	}
+
+	msgs := rec.IR.Conversations[0].Segments[0].Messages
+	var astBlocks []ir.ContentBlock
+	for _, m := range msgs {
+		if m.Role == "assistant" {
+			astBlocks = m.Blocks
+		}
+	}
+	if len(astBlocks) != 3 {
+		t.Fatalf("expected 3 tool_use blocks, got %d", len(astBlocks))
+	}
+	// 1. Valid JSON on regular tool -> ToolInput populated, ToolInputRaw omitted.
+	if astBlocks[0].ToolInput == nil || astBlocks[0].ToolInputRaw != "" {
+		t.Fatalf("expected Bash valid JSON to omit ToolInputRaw, got input=%v raw=%q", astBlocks[0].ToolInput, astBlocks[0].ToolInputRaw)
+	}
+	// 2. apply_patch -> ToolInputRaw preserved.
+	if astBlocks[1].ToolInputRaw == "" {
+		t.Fatalf("expected apply_patch to preserve ToolInputRaw")
+	}
+	// 3. Malformed JSON -> ToolInputRaw preserved so diagnostics & UI error card work.
+	if astBlocks[2].ToolInputRaw != `{"cmd": broken` {
+		t.Fatalf("expected malformed JSON to preserve ToolInputRaw, got %q", astBlocks[2].ToolInputRaw)
+	}
+}

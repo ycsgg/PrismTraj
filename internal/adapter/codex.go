@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -35,7 +36,7 @@ func parseCodexFile(path, datasetID, jobID string) (*ir.TrialRecord, error) {
 	}
 
 	var rawSpans []ir.RawTelemetryEvent
-	var rawRecords []any
+	rawRecords := make([]json.RawMessage, 0, len(entries))
 	var firstTS, lastTS, prevTS *time.Time
 	var turns, totalIn, totalOut, totalCached, totalReasoning, toolCalls, toolErrors int
 	callIDToName := map[string]string{}
@@ -64,7 +65,7 @@ func parseCodexFile(path, datasetID, jobID string) (*ir.TrialRecord, error) {
 	}
 
 	for _, e := range entries {
-		rawRecords = append(rawRecords, e.Obj)
+		rawRecords = append(rawRecords, json.RawMessage(e.Raw))
 		ts := parseTime(asString(e.Obj["timestamp"]))
 		if ts != nil {
 			if firstTS == nil || ts.Before(*firstTS) {
@@ -170,8 +171,8 @@ func parseCodexFile(path, datasetID, jobID string) (*ir.TrialRecord, error) {
 				if callID != "" && name != "" {
 					callIDToName[callID] = name
 				}
-				parsedInput := parseToolArguments(rawArgs)
-				if name == "apply_patch" && rawArgs != "" {
+				parsedInput, toolInputRaw := parseToolInputWithRaw(name, rawArgs)
+				if strings.EqualFold(name, "apply_patch") && rawArgs != "" {
 					if _, isStr := parsedInput.(string); isStr {
 						parsedInput = map[string]any{"patch": rawArgs}
 					}
@@ -185,7 +186,7 @@ func parseCodexFile(path, datasetID, jobID string) (*ir.TrialRecord, error) {
 						ToolCallID:   callID,
 						ToolName:     name,
 						ToolInput:    parsedInput,
-						ToolInputRaw: rawArgs,
+						ToolInputRaw: toolInputRaw,
 					}},
 				}, e, ts)
 				if callID != "" {

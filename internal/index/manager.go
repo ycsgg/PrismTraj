@@ -9,9 +9,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prismtraj/prismtraj/internal/adapter"
@@ -35,6 +37,7 @@ type Manager struct {
 	trials       map[string]*ir.TrialRecord
 	timelines    map[string]*ir.TimelineReport
 	changes      map[string]*replay.ChangesReport
+	gzipCache    map[string]*trialGzipCache
 	searchEng    *search.Engine
 }
 
@@ -57,6 +60,7 @@ func NewManager(cacheDir string) (*Manager, error) {
 		trials:    make(map[string]*ir.TrialRecord),
 		timelines: make(map[string]*ir.TimelineReport),
 		changes:   make(map[string]*replay.ChangesReport),
+		gzipCache: make(map[string]*trialGzipCache),
 		searchEng: search.NewEngine(),
 	}, nil
 }
@@ -193,12 +197,13 @@ func (m *Manager) ReloadDataset(dsID string) (*ir.DatasetSummary, error) {
 }
 
 func (m *Manager) replaceExistingBundle(dsID string, bundle *ir.DatasetBundle) (*ir.DatasetSummary, error) {
+	prepared := prepareBundleArtifacts(bundle)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, exists := m.datasets[dsID]; !exists {
 		return nil, fmt.Errorf("%w: %s", ErrDatasetNotFound, dsID)
 	}
-	return m.registerBundleLocked(bundle), nil
+	return m.registerBundleLocked(bundle, prepared), nil
 }
 
 func deriveUploadCanonicalKey(bundle *ir.DatasetBundle) string {
@@ -258,41 +263,103 @@ func applyDatasetID(bundle *ir.DatasetBundle, dsID string) {
 	}
 }
 
-func (m *Manager) registerBundle(bundle *ir.DatasetBundle) *ir.DatasetSummary {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.registerBundleLocked(bundle)
+type preparedBundleArtifacts struct {
+	timelines []*ir.TimelineReport
+	searchIdx []*search.PreparedTrial
 }
 
-func (m *Manager) registerBundleLocked(bundle *ir.DatasetBundle) *ir.DatasetSummary {
+// prepareBundleArtifacts computes timeline reports, diagnostics, and full-text search tokens
+// concurrently across trials without holding Manager.mu.
+func prepareBundleArtifacts(bundle *ir.DatasetBundle) *preparedBundleArtifacts {
+	n := len(bundle.Trials)
+	res := &preparedBundleArtifacts{
+		timelines: make([]*ir.TimelineReport, n),
+		searchIdx: make([]*search.PreparedTrial, n),
+	}
+	processOne := func(i int) {
+		rec := bundle.Trials[i]
+		tl := timeline.BuildReport(rec)
+		diagnose.AnalyzeTrial(rec, tl)
+		res.timelines[i] = tl
+		res.searchIdx[i] = search.PrepareTrial(rec)
+	}
+	if n <= 1 {
+		for i := 0; i < n; i++ {
+			processOne(i)
+		}
+		return res
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 2 {
+		workers = 2
+	}
+	if workers > n {
+		workers = n
+	}
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= n {
+					return
+				}
+				processOne(idx)
+			}
+		}()
+	}
+	wg.Wait()
+	return res
+}
+
+func (m *Manager) registerBundle(bundle *ir.DatasetBundle) *ir.DatasetSummary {
+	prepared := prepareBundleArtifacts(bundle)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.registerBundleLocked(bundle, prepared)
+}
+
+func (m *Manager) registerBundleLocked(bundle *ir.DatasetBundle, prepared *preparedBundleArtifacts) *ir.DatasetSummary {
 
 	dsID := bundle.Summary.ID
 
-	// If reloading the same dataset ID, remove stale trial links first.
+	// If reloading the same dataset ID, remove stale trial links first in one batch.
 	if old, exists := m.datasets[dsID]; exists {
+		staleIDs := make([]string, 0, len(old.Trials))
 		for _, tr := range old.Trials {
-			delete(m.trials, tr.IR.Summary.ID)
-			delete(m.timelines, tr.IR.Summary.ID)
-			delete(m.changes, tr.IR.Summary.ID)
-			m.searchEng.RemoveTrial(tr.IR.Summary.ID)
+			tid := tr.IR.Summary.ID
+			delete(m.trials, tid)
+			delete(m.timelines, tid)
+			delete(m.changes, tid)
+			delete(m.gzipCache, tid)
+			staleIDs = append(staleIDs, tid)
 		}
+		m.searchEng.RemoveTrials(staleIDs)
 	} else {
 		m.datasetOrder = append(m.datasetOrder, dsID)
 	}
 
-	// Ensure globally unique trial IDs across mounted datasets & run timeline + diagnostics eagerly.
-	for _, rec := range bundle.Trials {
+	// Ensure globally unique trial IDs across mounted datasets & commit precomputed artifacts.
+	resolvedIDs := make([]string, len(bundle.Trials))
+	for i, rec := range bundle.Trials {
 		tid := rec.IR.Summary.ID
 		if existing, clash := m.trials[tid]; clash && existing.IR.Summary.DatasetID != dsID {
 			tid = dsID + "__" + tid
 			rec.IR.Summary.ID = tid
 		}
-		tl := timeline.BuildReport(rec)
-		diagnose.AnalyzeTrial(rec, tl)
+		tl := prepared.timelines[i]
+		if tl != nil {
+			tl.TrialID = tid
+		}
+		resolvedIDs[i] = tid
 		m.trials[tid] = rec
 		m.timelines[tid] = tl
-		m.searchEng.IndexTrial(rec)
+		delete(m.gzipCache, tid)
 	}
+	m.searchEng.IndexPreparedBatch(prepared.searchIdx, resolvedIDs)
 
 	// Sync tree node trial IDs in case any were disambiguated.
 	if bundle.Tree != nil {
@@ -355,12 +422,16 @@ func (m *Manager) DeleteDataset(dsID string) bool {
 			uploadToRemove = b.Summary.SourcePath
 		}
 	}
+	staleIDs := make([]string, 0, len(b.Trials))
 	for _, tr := range b.Trials {
-		delete(m.trials, tr.IR.Summary.ID)
-		delete(m.timelines, tr.IR.Summary.ID)
-		delete(m.changes, tr.IR.Summary.ID)
-		m.searchEng.RemoveTrial(tr.IR.Summary.ID)
+		tid := tr.IR.Summary.ID
+		delete(m.trials, tid)
+		delete(m.timelines, tid)
+		delete(m.changes, tid)
+		delete(m.gzipCache, tid)
+		staleIDs = append(staleIDs, tid)
 	}
+	m.searchEng.RemoveTrials(staleIDs)
 	delete(m.datasets, dsID)
 	filtered := m.datasetOrder[:0]
 	for _, id := range m.datasetOrder {
@@ -542,7 +613,7 @@ func (m *Manager) GetChanges(trialID string) (*replay.ChangesReport, bool) {
 	rep := replay.BuildChangesReport(rec)
 
 	m.mu.Lock()
-	if _, stillExists := m.trials[trialID]; stillExists {
+	if cur, stillExists := m.trials[trialID]; stillExists && cur == rec {
 		m.changes[trialID] = rep
 	}
 	m.mu.Unlock()

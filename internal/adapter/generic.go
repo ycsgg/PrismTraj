@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -24,14 +25,14 @@ func parseGenericFile(path, datasetID, jobID string) ([]*ir.TrialRecord, ir.Form
 		if err := json.Unmarshal(data, &single); err == nil {
 			switch v := single.(type) {
 			case map[string]any:
-				rec, fmtKind := parseGenericRecordObject(v, path, 1, 0, int64(len(data)), datasetID, jobID, baseName)
+				rec, fmtKind := parseGenericRecordObject(v, []json.RawMessage{json.RawMessage(bytes.TrimSpace(data))}, path, 1, 0, int64(len(data)), datasetID, jobID, baseName)
 				return []*ir.TrialRecord{rec}, fmtKind, nil
 			case []any:
 				var out []*ir.TrialRecord
 				detected := ir.FormatGenericJSONL
 				for idx, item := range v {
 					if m := asMap(item); m != nil {
-						rec, fk := parseGenericRecordObject(m, path, idx+1, 0, 0, datasetID, jobID, fmt.Sprintf("%s_%03d", baseName, idx+1))
+						rec, fk := parseGenericRecordObject(m, nil, path, idx+1, 0, 0, datasetID, jobID, fmt.Sprintf("%s_%03d", baseName, idx+1))
 						out = append(out, rec)
 						if fk == ir.FormatTrajViewerV1 {
 							detected = fk
@@ -61,14 +62,13 @@ func parseGenericFile(path, datasetID, jobID string) ([]*ir.TrialRecord, ir.Form
 	// Check if every line is a single chat message ({role, content}) rather than a record with messages[].
 	if entries[0].Obj["role"] != nil && entries[0].Obj["messages"] == nil && entries[0].Obj["trajs"] == nil && entries[0].Obj["record"] == nil {
 		msgs := make([]any, 0, len(entries))
-		rawRecords := make([]any, 0, len(entries))
+		rawRecords := make([]json.RawMessage, 0, len(entries))
 		for _, e := range entries {
 			msgs = append(msgs, e.Obj)
-			rawRecords = append(rawRecords, e.Obj)
+			rawRecords = append(rawRecords, json.RawMessage(e.Raw))
 		}
 		wrapper := map[string]any{"messages": msgs}
-		rec, _ := parseGenericRecordObject(wrapper, path, 1, 0, 0, datasetID, jobID, baseName)
-		rec.RawRecords = rawRecords
+		rec, _ := parseGenericRecordObject(wrapper, rawRecords, path, 1, 0, 0, datasetID, jobID, baseName)
 		return []*ir.TrialRecord{rec}, ir.FormatGenericJSONL, nil
 	}
 
@@ -79,7 +79,7 @@ func parseGenericFile(path, datasetID, jobID string) ([]*ir.TrialRecord, ir.Form
 		if len(entries) == 1 {
 			fallbackID = baseName
 		}
-		rec, fk := parseGenericRecordObject(e.Obj, path, e.Line, e.Offset, e.Length, datasetID, jobID, fallbackID)
+		rec, fk := parseGenericRecordObject(e.Obj, []json.RawMessage{json.RawMessage(e.Raw)}, path, e.Line, e.Offset, e.Length, datasetID, jobID, fallbackID)
 		out = append(out, rec)
 		if fk == ir.FormatTrajViewerV1 {
 			detected = fk
@@ -90,6 +90,7 @@ func parseGenericFile(path, datasetID, jobID string) ([]*ir.TrialRecord, ir.Form
 
 func parseGenericRecordObject(
 	obj map[string]any,
+	rawRecords []json.RawMessage,
 	path string,
 	line int,
 	offset, length int64,
@@ -262,10 +263,16 @@ func parseGenericRecordObject(
 	}
 	buildToolStats(trialIR)
 
+	if len(rawRecords) == 0 {
+		if b, err := json.Marshal(obj); err == nil {
+			rawRecords = []json.RawMessage{json.RawMessage(b)}
+		}
+	}
+
 	return &ir.TrialRecord{
 		IR:         trialIR,
 		RawSpans:   rawSpans,
-		RawRecords: []any{obj},
+		RawRecords: rawRecords,
 		RawFile:    path,
 	}, fmtKind
 }
@@ -315,12 +322,13 @@ func convertGenericChatMessage(m map[string]any) ir.Message {
 			name = firstNonEmpty(asString(fn["name"]), name)
 			rawArgs = firstNonEmpty(asString(fn["arguments"]), rawArgs)
 		}
+		toolInput, toolInputRaw := parseToolInputWithRaw(name, rawArgs)
 		blocks = append(blocks, ir.ContentBlock{
 			Type:         "tool_use",
 			ToolCallID:   asString(tc["id"]),
 			ToolName:     name,
-			ToolInput:    parseToolArguments(rawArgs),
-			ToolInputRaw: rawArgs,
+			ToolInput:    toolInput,
+			ToolInputRaw: toolInputRaw,
 		})
 	}
 

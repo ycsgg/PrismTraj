@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ChevronRight,
   ChevronDown,
@@ -29,13 +29,14 @@ interface MessageRowProps {
   diagnostics: Diagnostic[];
   toolCallToMsgRef: Record<string, string>;
   searchQuery?: string;
-  onToggleExpand: () => void;
-  onTogglePin: () => void;
+  onToggleExpand: (ref: string) => void;
+  onTogglePin: (msg: Message) => void;
   onOpenRaw: (seq?: number) => void;
   onJumpToMsg: (msgRef: string) => void;
   onJumpSubagent: (subConvId?: string) => void;
-  rowRef?: (el: HTMLDivElement | null) => void;
 }
+
+const MAX_INLINE_SPANS = 24;
 
 const roleStyles: Record<Message['role'], string> = {
   system: 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-400/30',
@@ -44,7 +45,7 @@ const roleStyles: Record<Message['role'], string> = {
   tool: 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/30',
 };
 
-export function MessageRow({
+export const MessageRow = React.memo(function MessageRow({
   message,
   expanded,
   selected,
@@ -58,19 +59,25 @@ export function MessageRow({
   onOpenRaw,
   onJumpToMsg,
   onJumpSubagent,
-  rowRef,
 }: MessageRowProps) {
   const { t } = useI18n();
+  const [showAllSpans, setShowAllSpans] = useState(false);
 
-  const toolUses = message.blocks.filter((b) => b.type === 'tool_use');
-  const toolResults = message.blocks.filter((b) => b.type === 'tool_result');
-  const thinkingBlock = message.blocks.find((b) => b.type === 'thinking');
-  const hasTodo = toolUses.some((b) => (b.tool_name || '').toLowerCase().includes('todo'));
-  const hasErr =
-    Boolean(message.has_format_error) ||
-    toolResults.some((b) => b.is_error) ||
-    (message.linked_spans?.some((s) => (s.exit_code != null && s.exit_code !== 0) || s.timed_out) ?? false);
-  const netSpans = message.linked_spans?.filter((s) => s.stream === 'net') ?? [];
+  const meta = useMemo(() => {
+    const toolUses = message.blocks.filter((b) => b.type === 'tool_use');
+    const toolResults = message.blocks.filter((b) => b.type === 'tool_result');
+    const thinkingBlock = message.blocks.find((b) => b.type === 'thinking');
+    const hasTodo = toolUses.some((b) => (b.tool_name || '').toLowerCase().includes('todo'));
+    const hasErr =
+      Boolean(message.has_format_error) ||
+      toolResults.some((b) => b.is_error) ||
+      (message.linked_spans?.some((s) => (s.exit_code != null && s.exit_code !== 0) || s.timed_out) ?? false);
+    const netSpans = message.linked_spans?.filter((s) => s.stream === 'net') ?? [];
+    const nonTodoToolUses = toolUses.filter((b) => !(b.tool_name || '').toLowerCase().includes('todo')).slice(0, 2);
+    return { toolUses, toolResults, thinkingBlock, hasTodo, hasErr, netSpans, nonTodoToolUses };
+  }, [message]);
+
+  const { toolUses, toolResults, thinkingBlock, hasTodo, hasErr, netSpans, nonTodoToolUses } = meta;
   const hasIssues = diagnostics.length > 0 || (message.issue_ids?.length ?? 0) > 0;
 
   const usage = message.usage;
@@ -79,11 +86,20 @@ export function MessageRow({
       ? Math.round((usage.cached_tokens / usage.input_tokens) * 100)
       : null;
 
+  const totalSpans = message.linked_spans?.length ?? 0;
+  const visibleSpans =
+    expanded && message.linked_spans
+      ? showAllSpans || totalSpans <= MAX_INLINE_SPANS
+        ? message.linked_spans
+        : message.linked_spans.slice(0, MAX_INLINE_SPANS)
+      : [];
+
   return (
     <div
-      ref={rowRef}
       data-msg-ref={message.ref}
       className={`rounded-lg border transition-colors ${
+        !expanded ? 'pt-msg-row-collapsed' : ''
+      } ${
         isJumpTarget ? 'pt-jump-flash' : ''
       } ${
         selected
@@ -97,11 +113,11 @@ export function MessageRow({
       <div
         role="button"
         tabIndex={0}
-        onClick={onToggleExpand}
+        onClick={() => onToggleExpand(message.ref)}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            onToggleExpand();
+            onToggleExpand(message.ref);
           }
         }}
         className={`flex items-center gap-2 px-2.5 py-1.5 cursor-pointer select-none text-[12px] ${
@@ -156,10 +172,7 @@ export function MessageRow({
               📝
             </span>
           )}
-          {toolUses
-            .filter((b) => !(b.tool_name || '').toLowerCase().includes('todo'))
-            .slice(0, 2)
-            .map((tu, idx) => (
+          {nonTodoToolUses.map((tu, idx) => (
               <span
                 key={idx}
                 className="px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-700 dark:text-blue-300 font-mono text-[10px] font-semibold uppercase"
@@ -267,7 +280,7 @@ export function MessageRow({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onTogglePin();
+                  onTogglePin(message);
                 }}
                 title={t('pinTooltip')}
                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition cursor-pointer ${
@@ -412,13 +425,26 @@ export function MessageRow({
           </div>
 
           {/* Linked Infra Spans Summary (ToolDock / NetDock) */}
-          {message.linked_spans && message.linked_spans.length > 0 && (
+          {totalSpans > 0 && (
             <div className="pt-1.5 border-t border-[var(--pt-border)]/70">
-              <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--pt-text-muted)] mb-1.5">
-                {t('linkedSpans')} ({message.linked_spans.length})
+              <div className="flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider text-[var(--pt-text-muted)] mb-1.5">
+                <span>
+                  {t('linkedSpans')} ({totalSpans})
+                </span>
+                {totalSpans > MAX_INLINE_SPANS && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllSpans((s) => !s)}
+                    className="normal-case tracking-normal font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                  >
+                    {showAllSpans
+                      ? `Collapse to ${MAX_INLINE_SPANS}`
+                      : `Show all ${totalSpans} spans (+${totalSpans - MAX_INLINE_SPANS})`}
+                  </button>
+                )}
               </div>
               <div className="space-y-1">
-                {message.linked_spans.map((span) => {
+                {visibleSpans.map((span) => {
                   if (span.stream === 'net') {
                     const isBlocked =
                       span.action?.startsWith('blocked') || span.action?.includes('silenced');
@@ -497,7 +523,7 @@ export function MessageRow({
       )}
     </div>
   );
-}
+});
 
 function ThinkingCard({
   text,
