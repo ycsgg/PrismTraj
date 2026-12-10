@@ -38,6 +38,13 @@
 - **A/B 组对比 & 并排看轨迹**：按任务与控制变量自动 1 对 1 配对，计算 Exact McNemar、Paired Bootstrap 与 Wilcoxon 显著性检验，拆出四象限任务列表，点击任意分歧题直接进入左右并排轨迹对比并高亮最早策略分叉轮次。
 - **工具与网络漏斗（Tool & NetDock Funnel）**：统计已声明工具 vs 实际调用工具（暴露未使用冗余工具）、工具调用量/错误率/超时/P95 耗时、NetDock 放行/拦截/缓存命中率与域名排行，支持按 Harness / 模型维度分组对比，一键下钻到全文搜索或具体轨迹。
 
+### 5. 结构化导出 + Agent CLI / MCP / Skill（让 Agent 跑高阶分析）
+无需在网页里手写复杂统计代码，PrismTraj 把多格式轨迹清洗为 6 张标准宽表（`trials`、`turns`、`tool_calls`、`net_requests`、`file_changes`、`diagnostics` + `manifest.json`），直接交给本地 Python/DuckDB 或 Coding Agent（Claude Code / Codex / Antigravity 等）深度分析：
+- **一键导出**：Web 顶栏 / 数据集弹窗点击下载按钮，或调用 `GET /api/v1/datasets/{id}/export`（支持 `.zip` 全量包或 `?table=trials&format=csv|jsonl` 单表下载）。
+- **Agent-first CLI**：`prismtraj export`、`summary`、`search`、`pareto`、`ab`、`funnel`、`inspect` 全部输出干净 JSON，便于 Agent 管道调用。
+- **内置 MCP Server（stdio）**：纯 Go 零依赖实现，运行 `prismtraj mcp [paths...]` 即可给任意支持 MCP 的 Agent 暴露 `mount_dataset`、`search_trajectories`、`analyze_pareto`、`compare_ab`、`analyze_funnel`、`get_trial_detail`、`export_tables` 等 9 个工具。
+- **配套 Agent Skill**：仓库内置 [skills/prismtraj-analyst/SKILL.md](skills/prismtraj-analyst/SKILL.md)，教 Agent 如何结合 CLI/MCP 与导出宽表 + Python 做严谨统计归因，并输出可直达 PrismTraj Web UI 的证据深链。
+
 ---
 
 ## 快速开始
@@ -78,18 +85,58 @@ npm run --prefix web typecheck
 
 ---
 
-## CLI 参数
+## CLI 子命令与 MCP 配置
 
 ```text
-Usage: prismtraj [flags] [paths...]
+Usage:
+  prismtraj [serve] [flags] [paths...]       启动 Web UI + REST API 服务（默认）
+  prismtraj export -o <out> [flags] <paths>  导出标准分析表（jsonl / csv / zip）
+  prismtraj summary <paths...>               输出数据集、轴分布与核心指标概览 JSON
+  prismtraj search [flags] <paths...>        跨轨迹全文 / 正则 / 仅报错检索
+  prismtraj pareto [flags] <paths...>        性价比帕累托前沿、95% CI 与 Pass@k
+  prismtraj ab --a k=v --b k=v <paths...>    配对 A/B 显著性检验与策略分叉轮次
+  prismtraj funnel [flags] <paths...>        Tool & NetDock 漏斗（支持 --trial 单轨迹）
+  prismtraj inspect --trial <id> <paths...>  分页读取单条轨迹详情（summary/messages/changes/timeline/issues）
+  prismtraj mcp [paths...]                   启动标准 stdio MCP Server
 
-Flags:
+Serve Flags:
   --port int          HTTP 服务端口（默认 8430）
   --host string       监听地址（默认 127.0.0.1）
   --root string       额外挂载的数据根目录（可选）
   --cache-dir string  上传文件缓存目录（默认 ~/.cache/prismtraj）
   --open              启动后自动打开浏览器
 ```
+
+### 常用 Agent / 脚本命令示例
+
+```bash
+# 导出为 JSONL + trials.csv 目录，供 Python / DuckDB 直接分析
+./bin/prismtraj export -o ./out_tables --format jsonl ./runs/job_01
+
+# A/B 显著性对比（JSON 输出）
+./bin/prismtraj ab --a harness=claude-code --b harness=codex-cli ./runs/job_01
+
+# 检索全部报错工具调用
+./bin/prismtraj search --errors --tool Bash ./runs/job_01
+
+# 查看单条轨迹工具漏斗与每次调用定位
+./bin/prismtraj funnel --trial tr_001 ./runs/job_01
+```
+
+### MCP Server 配置示例（Claude Code / Codex / Cursor / Antigravity）
+
+```json
+{
+  "mcpServers": {
+    "prismtraj": {
+      "command": "/path/to/bin/prismtraj",
+      "args": ["mcp", "/optional/path/to/runs_or_job_dir"]
+    }
+  }
+}
+```
+
+也可以将仓库中的 `skills/prismtraj-analyst` 复制到你的 Agent Skills 目录，让 Agent 自动按「宏观统计 → 导出宽表 Python 验证 → 微观 `msg_ref` 下钻 → 输出 Web 深链」的标准流程分析实验数据。
 
 ---
 
@@ -103,6 +150,7 @@ PrismTraj 采用开放接口设计，可零代码耦合接入外部评测系统�
 - `POST /api/v1/datasets` — 幂等挂载本地目录/文件/`.zip`：`{"path": "/abs/path", "label": "optional"}`
 - `POST /api/v1/datasets/upload` — 上传归档或轨迹文件（`multipart/form-data`，字段 `file`，支持可选 `dataset_key` 与 `label`；PrismBench `.zip` 自动按 `job.id` 幂等覆盖）
 - `POST /api/v1/datasets/{id}/reload` — 原地重新读取磁盘最新轨迹并重建索引（适合查看运行中的实验）
+- `GET /api/v1/datasets/{id}/export` & `GET /api/v1/export` — 导出结构化分析包（默认 `?format=zip` 含 `trials.csv` + 6 张 `.jsonl` 表 + `manifest.json`；或 `?table=trials&format=csv|jsonl` 单表下载）
 - `DELETE /api/v1/datasets/{id}` — 卸载数据集
 
 ### 轨迹、检索与分析
@@ -123,11 +171,13 @@ PrismTraj 采用开放接口设计，可零代码耦合接入外部评测系统�
 
 ```text
 PrismTraj/
-├── cmd/prismtraj/          # CLI 入口
+├── cmd/prismtraj/          # CLI 入口（serve / export / search / pareto / ab / funnel / inspect / mcp）
 ├── internal/
 │   ├── ir/                 # 统一规范 Trajectory IR 数据模型
 │   ├── adapter/            # 6 类格式探测器与适配器
 │   ├── index/              # 数据集注册表、幂等上传与原地刷新
+│   ├── export/             # 结构化宽表导出（JSONL / CSV / ZIP）
+│   ├── mcp/                # 纯 Go stdio MCP Server（9 个 Agent 分析工具）
 │   ├── search/             # 纯 Go 跨轨迹全文倒排索引引擎
 │   ├── replay/             # 文件活动解析、Myers Diff 与终态核验
 │   ├── timeline/           # 耗时拆解、KV Cache 诊断与 Perfetto 导出
@@ -136,6 +186,7 @@ PrismTraj/
 │   ├── api/                # REST API 与 SPA 静态服务
 │   └── webembed/           # go:embed 内嵌前端构建产物
 ├── web/                    # React 19 + TypeScript + Vite + Tailwind CSS v4 前端
+├── skills/prismtraj-analyst/ # 配套 Agent Skill（引导 Agent 使用 CLI/MCP/导出表做深度分析）
 └── Makefile                # build / test / dev-backend / dev-web
 ```
 

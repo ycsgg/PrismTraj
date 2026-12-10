@@ -265,6 +265,16 @@ func TestAPIEndToEnd(t *testing.T) {
 	if rec404.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 on unknown dataset reload, got %d", rec404.Code)
 	}
+
+	// 11. Verify structured export API (zip bundle + single CSV table)
+	recExpZip := doReq(http.MethodGet, "/api/v1/datasets/"+mountResp.Dataset.ID+"/export?format=zip", nil, "")
+	if recExpZip.Code != http.StatusOK || !strings.Contains(recExpZip.Header().Get("Content-Type"), "application/zip") {
+		t.Fatalf("export zip failed (%d): %s", recExpZip.Code, recExpZip.Header().Get("Content-Type"))
+	}
+	recExpCSV := doReq(http.MethodGet, "/api/v1/datasets/"+mountResp.Dataset.ID+"/export?table=trials&format=csv", nil, "")
+	if recExpCSV.Code != http.StatusOK || !strings.Contains(recExpCSV.Body.String(), "tr_live_2") || !strings.Contains(recExpCSV.Body.String(), "axis_model") {
+		t.Fatalf("export csv failed (%d): %s", recExpCSV.Code, recExpCSV.Body.String())
+	}
 }
 
 func mustJSON(s string) string {

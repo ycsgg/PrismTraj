@@ -13,6 +13,7 @@ import {
   Search,
   BarChart3,
   RefreshCw,
+  Download,
 } from 'lucide-react';
 import type { DatasetSummary } from '../types/traj';
 import type { AppViewMode } from '../types/analytics';
@@ -29,6 +30,7 @@ interface TopBarProps {
   onOpenDatasets: () => void;
   reloadingDataset?: boolean;
   onReloadDataset?: () => void;
+  onExportDataset?: () => void;
   onToggleDark: () => void;
   onCopyLink: () => void;
   onOpenRawModal: () => void;
@@ -46,6 +48,7 @@ export function TopBar({
   onOpenDatasets,
   reloadingDataset = false,
   onReloadDataset,
+  onExportDataset,
   onToggleDark,
   onCopyLink,
   onOpenRawModal,
@@ -194,9 +197,21 @@ export function TopBar({
                 onClick={onReloadDataset}
                 disabled={reloadingDataset}
                 title={reloadingDataset ? t('reloadingDataset') : t('reloadDataset')}
-                className="px-2 py-1.5 rounded-r-lg border border-[var(--pt-border)] bg-[var(--pt-surface-2)] hover:border-blue-500/50 hover:text-blue-600 dark:hover:text-blue-400 text-[var(--pt-text-secondary)] disabled:opacity-60 transition cursor-pointer shrink-0"
+                className={`px-2 py-1.5 border border-[var(--pt-border)] bg-[var(--pt-surface-2)] hover:border-blue-500/50 hover:text-blue-600 dark:hover:text-blue-400 text-[var(--pt-text-secondary)] disabled:opacity-60 transition cursor-pointer shrink-0 ${
+                  onExportDataset ? 'border-r-0' : 'rounded-r-lg'
+                }`}
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${reloadingDataset ? 'animate-spin text-blue-600 dark:text-blue-400' : ''}`} />
+              </button>
+            )}
+            {activeDataset && onExportDataset && (
+              <button
+                type="button"
+                onClick={onExportDataset}
+                title={t('exportDataset')}
+                className="px-2 py-1.5 rounded-r-lg border border-[var(--pt-border)] bg-[var(--pt-surface-2)] hover:border-blue-500/50 hover:text-blue-600 dark:hover:text-blue-400 text-[var(--pt-text-secondary)] transition cursor-pointer shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
               </button>
             )}
           </div>

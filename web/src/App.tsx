@@ -728,6 +728,11 @@ function PrismTrajApp() {
         onReloadDataset={() => {
           void handleReloadDataset(activeDatasetId);
         }}
+        onExportDataset={() => {
+          if (activeDatasetId) {
+            void apiClient.exportDatasetZip(activeDatasetId, activeDataset?.label);
+          }
+        }}
         onToggleDark={() => setDark((d) => !d)}
         onCopyLink={() => {
           navigator.clipboard?.writeText(window.location.href).catch(() => {});
@@ -1125,6 +1130,9 @@ function PrismTrajApp() {
           await handleReloadDataset(id);
         }}
         reloadingDatasetId={reloadingDatasetId}
+        onExportDataset={async (id, label) => {
+          await apiClient.exportDatasetZip(id, label);
+        }}
         onDeleteDataset={async (id) => {
           await apiClient.deleteDataset(id);
           await refreshDatasets(id === activeDatasetId ? null : activeDatasetId);

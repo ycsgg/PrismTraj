@@ -16,6 +16,7 @@ import (
 
 	"github.com/prismtraj/prismtraj/internal/adapter"
 	"github.com/prismtraj/prismtraj/internal/diagnose"
+	"github.com/prismtraj/prismtraj/internal/export"
 	"github.com/prismtraj/prismtraj/internal/ir"
 	"github.com/prismtraj/prismtraj/internal/replay"
 	"github.com/prismtraj/prismtraj/internal/search"
@@ -565,4 +566,46 @@ func (m *Manager) ListAllTrialRecords() []*ir.TrialRecord {
 // Search executes a cross-trajectory full-text and structured filter query.
 func (m *Manager) Search(req search.SearchRequest) (*search.SearchResponse, error) {
 	return m.searchEng.Search(req)
+}
+
+// ExportTables builds normalized analytical tables for the specified dataset IDs (or all datasets if empty).
+func (m *Manager) ExportTables(datasetIDs []string) (*export.Tables, bool) {
+	m.mu.RLock()
+	var recs []*ir.TrialRecord
+	if len(datasetIDs) == 0 {
+		for _, dsID := range m.datasetOrder {
+			if b, ok := m.datasets[dsID]; ok {
+				recs = append(recs, b.Trials...)
+			}
+		}
+	} else {
+		foundAny := false
+		for _, dsID := range datasetIDs {
+			if b, ok := m.datasets[dsID]; ok {
+				foundAny = true
+				recs = append(recs, b.Trials...)
+			}
+		}
+		if !foundAny {
+			m.mu.RUnlock()
+			return nil, false
+		}
+	}
+	tlSnap := make(map[string]*ir.TimelineReport, len(recs))
+	chSnap := make(map[string]*replay.ChangesReport, len(recs))
+	for _, r := range recs {
+		if r == nil || r.IR == nil {
+			continue
+		}
+		tid := r.IR.Summary.ID
+		if tl, ok := m.timelines[tid]; ok {
+			tlSnap[tid] = tl
+		}
+		if ch, ok := m.changes[tid]; ok {
+			chSnap[tid] = ch
+		}
+	}
+	m.mu.RUnlock()
+
+	return export.BuildTables(recs, tlSnap, chSnap), true
 }

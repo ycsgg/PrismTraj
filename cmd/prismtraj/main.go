@@ -19,6 +19,15 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "export", "summary", "search", "pareto", "ab", "funnel", "inspect", "mcp", "help", "-h", "--help":
+			os.Exit(runSubcommand(os.Args[1], os.Args[2:]))
+		case "serve":
+			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
+		}
+	}
+
 	host := flag.String("host", "127.0.0.1", "HTTP listen host")
 	port := flag.Int("port", 8430, "HTTP listen port")
 	root := flag.String("root", "", "Optional read-only runs/trajectories directory to mount on startup")

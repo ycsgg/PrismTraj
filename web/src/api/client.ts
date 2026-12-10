@@ -118,6 +118,19 @@ class PrismTrajClient {
     const blob = await res.blob();
     triggerBlobDownload(blob, `${trialId}.perfetto.json`);
   }
+
+  async exportDatasetZip(datasetId?: string | null, label?: string): Promise<void> {
+    const url = datasetId
+      ? `/api/v1/datasets/${encodeURIComponent(datasetId)}/export?format=zip`
+      : '/api/v1/export?format=zip';
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(`Failed to export dataset: ${res.status} ${res.statusText}`);
+    }
+    const blob = await res.blob();
+    const safeName = (label || datasetId || 'prismtraj-export').replace(/[^a-zA-Z0-9._-]+/g, '_');
+    triggerBlobDownload(blob, `${safeName}-analysis.zip`);
+  }
 }
 
 function triggerBlobDownload(blob: Blob, filename: string) {

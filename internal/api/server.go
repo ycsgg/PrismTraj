@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/prismtraj/prismtraj/internal/export"
 	"github.com/prismtraj/prismtraj/internal/index"
 	"github.com/prismtraj/prismtraj/internal/ir"
 	"github.com/prismtraj/prismtraj/internal/timeline"
@@ -66,6 +67,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/datasets/{id}/reload", s.handleReloadDataset)
 	s.mux.HandleFunc("DELETE /api/v1/datasets/{id}", s.handleDeleteDataset)
 	s.mux.HandleFunc("GET /api/v1/datasets/{id}/trials", s.handleDatasetTrials)
+	s.mux.HandleFunc("GET /api/v1/datasets/{id}/export", s.handleDatasetExport)
+	s.mux.HandleFunc("GET /api/v1/export", s.handleExportAll)
 
 	s.mux.HandleFunc("GET /api/v1/trials/{id}/ir", s.handleTrialIR)
 	s.mux.HandleFunc("GET /api/v1/trials/{id}/changes", s.handleTrialChanges)
@@ -199,6 +202,75 @@ func (s *Server) handleDatasetTrials(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleDatasetExport(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	tables, ok := s.mgr.ExportTables([]string{id})
+	if !ok {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("dataset %q not found", id))
+		return
+	}
+	s.writeExportResponse(w, r, sanitizeDownloadFilename(id), tables)
+}
+
+func (s *Server) handleExportAll(w http.ResponseWriter, r *http.Request) {
+	var dsIDs []string
+	if raw := strings.TrimSpace(r.URL.Query().Get("dataset_id")); raw != "" {
+		dsIDs = strings.Split(raw, ",")
+	}
+	tables, ok := s.mgr.ExportTables(dsIDs)
+	if !ok {
+		writeError(w, http.StatusNotFound, "requested dataset not found")
+		return
+	}
+	baseName := "prismtraj-export"
+	if len(dsIDs) == 1 {
+		baseName = sanitizeDownloadFilename(dsIDs[0])
+	}
+	s.writeExportResponse(w, r, baseName, tables)
+}
+
+func (s *Server) writeExportResponse(w http.ResponseWriter, r *http.Request, baseName string, tables *export.Tables) {
+	q := r.URL.Query()
+	table := strings.TrimSpace(q.Get("table"))
+	format := strings.ToLower(strings.TrimSpace(q.Get("format")))
+
+	if table != "" {
+		if format == "" {
+			format = "jsonl"
+		}
+		if format != "jsonl" && format != "csv" {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("unsupported table format %q (use jsonl or csv)", format))
+			return
+		}
+		ct := "application/x-ndjson; charset=utf-8"
+		if format == "csv" {
+			ct = "text/csv; charset=utf-8"
+		}
+		safeTable := sanitizeDownloadFilename(table)
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-%s.%s"`, baseName, safeTable, format))
+		if err := tables.WriteSingleTable(w, table, format); err != nil {
+			// If headers weren't flushed yet, report error cleanly.
+			writeError(w, http.StatusBadRequest, err.Error())
+		}
+		return
+	}
+
+	if format != "" && format != "zip" {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("unsupported bundle format %q (use zip, or specify ?table=...&format=csv|jsonl)", format))
+		return
+	}
+	zipBytes, err := tables.ZipBytes()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "build export zip: "+err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-analysis.zip"`, baseName))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(zipBytes)
 }
 
 func (s *Server) handleTrialIR(w http.ResponseWriter, r *http.Request) {

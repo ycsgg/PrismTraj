@@ -3,6 +3,7 @@ import {
   X,
   FolderOpen,
   Upload,
+  Download,
   Trash2,
   RefreshCw,
   CheckCircle2,
@@ -24,6 +25,7 @@ interface DatasetModalProps {
   onUploadFile: (file: File) => Promise<void>;
   onReloadDataset?: (id: string) => Promise<void>;
   reloadingDatasetId?: string | null;
+  onExportDataset?: (id: string, label: string) => Promise<void>;
   onDeleteDataset: (id: string) => Promise<void>;
 }
 
@@ -46,6 +48,7 @@ export function DatasetModal({
   onUploadFile,
   onReloadDataset,
   reloadingDatasetId = null,
+  onExportDataset,
   onDeleteDataset,
 }: DatasetModalProps) {
   const { t } = useI18n();
@@ -269,6 +272,24 @@ export function DatasetModal({
                                 reloadingDatasetId === ds.id ? 'animate-spin text-blue-600 dark:text-blue-400' : ''
                               }`}
                             />
+                          </button>
+                        )}
+                        {onExportDataset && (
+                          <button
+                            type="button"
+                            title={t('exportDataset')}
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              setError(null);
+                              try {
+                                await onExportDataset(ds.id, ds.label);
+                              } catch (err) {
+                                setError(err instanceof Error ? err.message : String(err));
+                              }
+                            }}
+                            className="p-1 rounded text-[var(--pt-text-muted)] hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-500/10 transition cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
                           </button>
                         )}
                         <button
