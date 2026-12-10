@@ -15,7 +15,6 @@ import {
 } from 'lucide-react';
 import { analyticsClient } from '../api/analyticsClient';
 import { useI18n, type I18nKey } from '../i18n';
-import type { DataMode } from '../api/client';
 import type { DatasetSummary } from '../types/traj';
 import type {
   SearchHit,
@@ -28,7 +27,6 @@ import { getStatusClasses } from '../utils/format';
 interface SearchViewProps {
   datasets: DatasetSummary[];
   activeDatasetId: string | null;
-  mode: DataMode;
   initialQuery?: string;
   initialPreset?: SearchPreset | null;
   focusTick?: number;
@@ -86,7 +84,6 @@ function blockTypeLabelKey(bt: string): I18nKey | null {
 export function SearchView({
   datasets,
   activeDatasetId,
-  mode,
   initialQuery = '',
   initialPreset,
   focusTick = 0,
@@ -118,6 +115,7 @@ export function SearchView({
     initialPreset?.axes ? { ...initialPreset.axes } : {}
   );
   const [toolFilter, setToolFilter] = useState<string>(() => initialPreset?.tool_name ?? '');
+  const [trialFilter, setTrialFilter] = useState<string>(() => initialPreset?.trial_id ?? '');
   const [blockType, setBlockType] = useState<string>(() => initialPreset?.block_types?.[0] ?? '');
 
   // Display & pagination
@@ -146,6 +144,7 @@ export function SearchView({
     setCaseSensitive(false);
     setOnlyErrors(Boolean(initialPreset.only_errors));
     setToolFilter(initialPreset.tool_name ?? '');
+    setTrialFilter(initialPreset.trial_id ?? '');
     setBlockType(initialPreset.block_types?.[0] ?? '');
     setStatusFilter(initialPreset.status ?? 'all');
     setAxisFilters(initialPreset.axes ? { ...initialPreset.axes } : {});
@@ -182,7 +181,7 @@ export function SearchView({
   // Reset offset whenever any filter changes
   useEffect(() => {
     setOffset(0);
-  }, [scopedDatasetIds, statusFilter, axisFilters, toolFilter, blockType, regexMode, caseSensitive, onlyErrors, mode]);
+  }, [scopedDatasetIds, trialFilter, statusFilter, axisFilters, toolFilter, blockType, regexMode, caseSensitive, onlyErrors]);
 
   // Execute search request
   useEffect(() => {
@@ -202,6 +201,7 @@ export function SearchView({
           regex: regexMode || undefined,
           case_sensitive: caseSensitive || undefined,
           dataset_ids: scopedDatasetIds,
+          trial_ids: trialFilter ? [trialFilter] : undefined,
           axes: Object.keys(cleanAxes).length > 0 ? cleanAxes : undefined,
           status: statusFilter !== 'all' ? statusFilter : undefined,
           block_types: blockType ? [blockType] : undefined,
@@ -234,9 +234,9 @@ export function SearchView({
     statusFilter,
     axisFilters,
     toolFilter,
+    trialFilter,
     blockType,
     offset,
-    mode,
     reloadToken,
   ]);
 
@@ -250,17 +250,19 @@ export function SearchView({
     return (
       statusFilter !== 'all' ||
       Boolean(toolFilter) ||
+      Boolean(trialFilter) ||
       Boolean(blockType) ||
       onlyErrors ||
       regexMode ||
       caseSensitive ||
       Object.values(axisFilters).some(Boolean)
     );
-  }, [statusFilter, toolFilter, blockType, onlyErrors, regexMode, caseSensitive, axisFilters]);
+  }, [statusFilter, toolFilter, trialFilter, blockType, onlyErrors, regexMode, caseSensitive, axisFilters]);
 
   const clearAllFilters = () => {
     setStatusFilter('all');
     setToolFilter('');
+    setTrialFilter('');
     setBlockType('');
     setOnlyErrors(false);
     setRegexMode(false);
@@ -434,6 +436,21 @@ export function SearchView({
               <Filter className="w-3 h-3" />
               {t('axisFilters')}:
             </span>
+
+            {trialFilter && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-blue-500/40 bg-blue-600/12 text-blue-700 dark:text-blue-300 font-mono text-[11px] font-semibold">
+                <span>
+                  {t('searchScopedTrial')}: {trialFilter}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setTrialFilter('')}
+                  className="hover:text-blue-900 dark:hover:text-white cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            )}
 
             {/* Status dropdown */}
             <label className="inline-flex items-center gap-1 bg-[var(--pt-surface-2)] border border-[var(--pt-border)] rounded-md px-2 py-0.5">

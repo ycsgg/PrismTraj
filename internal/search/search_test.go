@@ -236,7 +236,7 @@ func TestSearchFullTextAndCJK(t *testing.T) {
 
 	// 7. Structured axis & tool filters
 	res, err = eng.Search(SearchRequest{
-		Axes:      map[string]string{"harness": "codex-cli"},
+		Axes:       map[string]string{"harness": "codex-cli"},
 		BlockTypes: []string{"net"},
 	})
 	if err != nil {

@@ -12,6 +12,7 @@ import (
 type FunnelRequest struct {
 	DatasetIDs []string          `json:"dataset_ids,omitempty"`
 	JobIDs     []string          `json:"job_ids,omitempty"`
+	TrialIDs   []string          `json:"trial_ids,omitempty"`
 	Filters    map[string]string `json:"filters,omitempty"`
 	GroupBy    string            `json:"group_by,omitempty"`
 }
@@ -23,6 +24,20 @@ type FunnelTrialRef struct {
 	DisplayStatus ir.DisplayStatus `json:"display_status"`
 	Count         int              `json:"count"`
 	Errors        int              `json:"errors,omitempty"`
+}
+
+// FunnelCallRef points to a concrete invocation inside a single trial for exact message jump.
+type FunnelCallRef struct {
+	ConvID      string `json:"conv_id"`
+	MsgRef      string `json:"msg_ref"`
+	Turn        int    `json:"turn,omitempty"`
+	Seq         int64  `json:"seq,omitempty"`
+	DurationMS  int64  `json:"duration_ms,omitempty"`
+	IsEstimated bool   `json:"is_estimated,omitempty"`
+	IsError     bool   `json:"is_error,omitempty"`
+	ExitCode    *int   `json:"exit_code,omitempty"`
+	Action      string `json:"action,omitempty"`
+	Preview     string `json:"preview,omitempty"`
 }
 
 // UnusedToolStat represents a tool declared in prompts/schemas that was never invoked.
@@ -50,6 +65,7 @@ type ToolFunnelRow struct {
 	ColdStartMS      int64            `json:"cold_start_ms"`
 	IsEstimated      bool             `json:"is_estimated,omitempty"`
 	SampleTrials     []FunnelTrialRef `json:"sample_trials"`
+	CallRefs         []FunnelCallRef  `json:"call_refs,omitempty"`
 }
 
 // ToolFunnelSummary aggregates tool declaration, invocation, error, timeout, and latency metrics.
@@ -91,6 +107,7 @@ type NetDomainFunnelRow struct {
 	TotalBytes    int64            `json:"total_bytes"`
 	Actions       []string         `json:"actions"`
 	SampleTrials  []FunnelTrialRef `json:"sample_trials"`
+	CallRefs      []FunnelCallRef  `json:"call_refs,omitempty"`
 }
 
 // NetFunnelSummary aggregates NetDock request volume, policy enforcement, caching, and domains.
@@ -153,20 +170,23 @@ type toolAgg struct {
 	isEstimated      bool
 	durations        []int64
 	trialHits        map[string]*FunnelTrialRef
+	spanCallRefs     []FunnelCallRef
+	llmCallRefs      []FunnelCallRef
 }
 
 type domainAgg struct {
-	domain      string
-	requests    int
-	allowed     int
-	blocked     int
-	cacheHits   int
-	totalMS     int64
-	durCount    int
-	totalBytes  int64
-	trials      map[string]bool
-	actions     map[string]bool
-	trialHits   map[string]*FunnelTrialRef
+	domain     string
+	requests   int
+	allowed    int
+	blocked    int
+	cacheHits  int
+	totalMS    int64
+	durCount   int
+	totalBytes int64
+	trials     map[string]bool
+	actions    map[string]bool
+	trialHits  map[string]*FunnelTrialRef
+	callRefs   []FunnelCallRef
 }
 
 type groupAgg struct {
@@ -186,6 +206,7 @@ type groupAgg struct {
 func ComputeFunnel(records []*ir.TrialRecord, req FunnelRequest) *FunnelResponse {
 	dsSet := toSet(req.DatasetIDs)
 	jobSet := toSet(req.JobIDs)
+	trialSet := toSet(req.TrialIDs)
 
 	axisValSets := map[string]map[string]bool{}
 	var scoped []*ir.TrialRecord
@@ -198,6 +219,9 @@ func ComputeFunnel(records []*ir.TrialRecord, req FunnelRequest) *FunnelResponse
 			continue
 		}
 		if len(jobSet) > 0 && !jobSet[sum.JobID] {
+			continue
+		}
+		if len(trialSet) > 0 && !trialSet[sum.ID] {
 			continue
 		}
 		for k, v := range sum.Axes {
@@ -364,11 +388,48 @@ func ComputeFunnel(records []*ir.TrialRecord, req FunnelRequest) *FunnelResponse
 			}
 		}
 
-		// 3. Scan LinkedSpans for per-call durations (P95), self-heals, and detailed NetDock spans.
+		// 3. Scan LinkedSpans (and LLM tool_use blocks when in single-trial mode) for P95, self-heals, call refs, and NetDock spans.
+		collectCallRefs := len(scoped) == 1
+		callIDError := map[string]bool{}
+		if collectCallRefs {
+			for _, conv := range rec.IR.Conversations {
+				for _, seg := range conv.Segments {
+					for _, msg := range seg.Messages {
+						for _, b := range msg.Blocks {
+							if b.Type == "tool_result" && b.ToolCallID != "" && b.IsError {
+								callIDError[b.ToolCallID] = true
+							}
+						}
+					}
+				}
+			}
+		}
+
 		netSpansSeen := 0
 		for _, conv := range rec.IR.Conversations {
 			for _, seg := range conv.Segments {
 				for _, msg := range seg.Messages {
+					if collectCallRefs {
+						for _, b := range msg.Blocks {
+							if b.Type != "tool_use" {
+								continue
+							}
+							tName := strings.TrimSpace(b.ToolName)
+							if tName == "" {
+								continue
+							}
+							if ta, ok := toolsMap[tName]; ok {
+								ta.llmCallRefs = append(ta.llmCallRefs, FunnelCallRef{
+									ConvID:  conv.ID,
+									MsgRef:  msg.Ref,
+									Turn:    msg.Turn,
+									Seq:     msg.Seq,
+									IsError: callIDError[b.ToolCallID],
+									Preview: previewToolInput(b.ToolInput, b.ToolInputRaw),
+								})
+							}
+						}
+					}
 					for _, sp := range msg.LinkedSpans {
 						switch sp.Stream {
 						case "tool":
@@ -383,6 +444,20 @@ func ComputeFunnel(records []*ir.TrialRecord, req FunnelRequest) *FunnelResponse
 									}
 									if sp.SelfHealed {
 										ta.selfHealed++
+									}
+									if collectCallRefs && !sp.Synthetic {
+										isErr := sp.TimedOut || (sp.ExitCode != nil && *sp.ExitCode != 0)
+										ta.spanCallRefs = append(ta.spanCallRefs, FunnelCallRef{
+											ConvID:      conv.ID,
+											MsgRef:      msg.Ref,
+											Turn:        msg.Turn,
+											Seq:         sp.Seq,
+											DurationMS:  sp.DurationMS,
+											IsEstimated: sp.IsEstimated,
+											IsError:     isErr,
+											ExitCode:    sp.ExitCode,
+											Preview:     previewSpanCmd(sp),
+										})
 									}
 								}
 							}
@@ -422,6 +497,22 @@ func ComputeFunnel(records []*ir.TrialRecord, req FunnelRequest) *FunnelResponse
 							da.totalBytes += sp.Bytes
 							da.trials[tid] = true
 							da.actions[act] = true
+							if collectCallRefs {
+								preview := strings.TrimSpace(sp.Method + " " + sp.URL)
+								if preview == "" {
+									preview = sp.Domain
+								}
+								da.callRefs = append(da.callRefs, FunnelCallRef{
+									ConvID:     conv.ID,
+									MsgRef:     msg.Ref,
+									Turn:       msg.Turn,
+									Seq:        sp.Seq,
+									DurationMS: sp.DurationMS,
+									IsError:    blocked,
+									Action:     act,
+									Preview:    truncatePreview(preview, 120),
+								})
+							}
 							ref := da.trialHits[tid]
 							if ref == nil {
 								ref = &FunnelTrialRef{
@@ -582,6 +673,9 @@ func ComputeFunnel(records []*ir.TrialRecord, req FunnelRequest) *FunnelResponse
 			continue
 		}
 
+		if ta.errors > ta.calls {
+			ta.calls = ta.errors
+		}
 		toolSummary.UsedToolsCount++
 		succeeded := maxInt(0, ta.calls-ta.errors)
 		toolSummary.TotalCalls += ta.calls
@@ -608,6 +702,13 @@ func ComputeFunnel(records []*ir.TrialRecord, req FunnelRequest) *FunnelResponse
 			covPct = roundTo(float64(len(ta.trialsUsed))/float64(nTrials)*100, 1)
 		}
 
+		var callRefs []FunnelCallRef
+		if len(ta.spanCallRefs) > 0 {
+			callRefs = ta.spanCallRefs
+		} else if len(ta.llmCallRefs) > 0 {
+			callRefs = ta.llmCallRefs
+		}
+
 		toolSummary.Tools = append(toolSummary.Tools, ToolFunnelRow{
 			Name:             ta.name,
 			Calls:            ta.calls,
@@ -626,6 +727,7 @@ func ComputeFunnel(records []*ir.TrialRecord, req FunnelRequest) *FunnelResponse
 			ColdStartMS:      ta.coldStartMS,
 			IsEstimated:      ta.isEstimated,
 			SampleTrials:     topTrialRefs(ta.trialHits, 5),
+			CallRefs:         callRefs,
 		})
 	}
 
@@ -699,6 +801,7 @@ func ComputeFunnel(records []*ir.TrialRecord, req FunnelRequest) *FunnelResponse
 			TotalBytes:    da.totalBytes,
 			Actions:       acts,
 			SampleTrials:  topTrialRefs(da.trialHits, 5),
+			CallRefs:      da.callRefs,
 		})
 	}
 	sort.Slice(netSummary.Domains, func(i, j int) bool {
@@ -849,4 +952,38 @@ func topMapKeys(m map[string]int, limit int) []string {
 		out[i] = x.k
 	}
 	return out
+}
+
+func previewToolInput(input any, raw string) string {
+	if m, ok := input.(map[string]any); ok {
+		for _, k := range []string{"command", "cmd", "file_path", "path", "pattern", "query", "url"} {
+			if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+				return truncatePreview(s, 110)
+			}
+		}
+	}
+	return truncatePreview(raw, 110)
+}
+
+func previewSpanCmd(sp ir.LinkedSpan) string {
+	parts := []string{}
+	if sp.Cmd != "" {
+		parts = append(parts, sp.Cmd)
+	}
+	if len(sp.Args) > 0 {
+		parts = append(parts, strings.Join(sp.Args, " "))
+	}
+	return truncatePreview(strings.Join(parts, " "), 110)
+}
+
+func truncatePreview(s string, maxRunes int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", " "), "\n", " "))
+	for strings.Contains(s, "  ") {
+		s = strings.ReplaceAll(s, "  ", " ")
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
 }

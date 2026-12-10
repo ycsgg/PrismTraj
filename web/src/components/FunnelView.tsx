@@ -29,9 +29,9 @@ import {
 } from 'lucide-react';
 import { analyticsClient } from '../api/analyticsClient';
 import { useI18n } from '../i18n';
-import type { DataMode } from '../api/client';
 import type { DatasetSummary } from '../types/traj';
 import type {
+  FunnelCallRef,
   FunnelResponse,
   FunnelTrialRef,
   NetDomainFunnelRow,
@@ -44,9 +44,10 @@ interface FunnelViewProps {
   datasets: DatasetSummary[];
   activeDatasetId: string | null;
   scopedDatasetIds?: string[];
-  mode: DataMode;
+  trialId?: string;
   reloadToken?: number;
   onOpenTrial: (trialId: string) => void;
+  onJumpToMsg?: (msgRef: string, convId?: string) => void;
   onOpenSearchPreset: (preset: SearchPreset) => void;
 }
 
@@ -89,12 +90,14 @@ export function FunnelView({
   datasets,
   activeDatasetId,
   scopedDatasetIds,
-  mode,
+  trialId,
   reloadToken = 0,
   onOpenTrial,
+  onJumpToMsg,
   onOpenSearchPreset,
 }: FunnelViewProps) {
   const { t } = useI18n();
+  const isSingleTrial = Boolean(trialId);
 
   const [axisFilters, setAxisFilters] = useState<Record<string, string>>({});
   const [groupBy, setGroupBy] = useState<string>('');
@@ -117,13 +120,13 @@ export function FunnelView({
   });
   const [expandedDomain, setExpandedDomain] = useState<string | null>(null);
 
-  // Reset filters when scope or mode changes
+  // Reset filters when scope or trial changes
   useEffect(() => {
     setAxisFilters({});
     setGroupBy('');
     setExpandedTool(null);
     setExpandedDomain(null);
-  }, [activeDatasetId, scopedDatasetIds, mode]);
+  }, [activeDatasetId, scopedDatasetIds, trialId]);
 
   // Fetch funnel statistics
   useEffect(() => {
@@ -132,17 +135,23 @@ export function FunnelView({
     setError(null);
 
     const activeFilters: Record<string, string> = {};
-    for (const [k, v] of Object.entries(axisFilters)) {
-      if (v) activeFilters[k] = v;
+    if (!trialId) {
+      for (const [k, v] of Object.entries(axisFilters)) {
+        if (v) activeFilters[k] = v;
+      }
     }
 
     (async () => {
       try {
-        const res = await analyticsClient.fetchFunnel({
-          dataset_ids: scopedDatasetIds,
-          filters: Object.keys(activeFilters).length > 0 ? activeFilters : undefined,
-          group_by: groupBy || undefined,
-        });
+        const res = await analyticsClient.fetchFunnel(
+          trialId
+            ? { trial_ids: [trialId] }
+            : {
+                dataset_ids: scopedDatasetIds,
+                filters: Object.keys(activeFilters).length > 0 ? activeFilters : undefined,
+                group_by: groupBy || undefined,
+              }
+        );
         if (!cancelled) {
           setData(res);
         }
@@ -158,7 +167,7 @@ export function FunnelView({
     return () => {
       cancelled = true;
     };
-  }, [scopedDatasetIds, axisFilters, groupBy, mode, reloadToken]);
+  }, [scopedDatasetIds, trialId, axisFilters, groupBy, reloadToken]);
 
   const availableAxes = data?.available_axes ?? [];
   const axisValues = data?.axis_values ?? {};
@@ -259,18 +268,20 @@ export function FunnelView({
 
   const handleSearchTool = (toolName: string) => {
     onOpenSearchPreset({
+      trial_id: trialId,
       tool_name: toolName,
-      axes: Object.keys(activeFiltersClean).length > 0 ? activeFiltersClean : undefined,
-      scope_all_datasets: scopeAll,
+      axes: !trialId && Object.keys(activeFiltersClean).length > 0 ? activeFiltersClean : undefined,
+      scope_all_datasets: trialId ? false : scopeAll,
     });
   };
 
   const handleSearchDomain = (domain: string) => {
     onOpenSearchPreset({
+      trial_id: trialId,
       query: domain,
       block_types: ['net'],
-      axes: Object.keys(activeFiltersClean).length > 0 ? activeFiltersClean : undefined,
-      scope_all_datasets: scopeAll,
+      axes: !trialId && Object.keys(activeFiltersClean).length > 0 ? activeFiltersClean : undefined,
+      scope_all_datasets: trialId ? false : scopeAll,
     });
   };
 
@@ -281,7 +292,8 @@ export function FunnelView({
 
   return (
     <div className="space-y-4">
-      {/* 1. Compact Filter Bar */}
+      {/* 1. Compact Filter Bar (multi-trial analytics mode only) */}
+      {!isSingleTrial && (
       <div className="surface-card p-3 flex flex-wrap items-center gap-2 text-[11.5px]">
         <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--pt-text-muted)]">
           <Filter className="w-3 h-3" />
@@ -351,6 +363,7 @@ export function FunnelView({
           </span>
         </span>
       </div>
+      )}
 
       {loading && !data ? (
         <div className="surface-card p-10 flex items-center justify-center gap-2 text-[var(--pt-text-muted)]">
@@ -705,12 +718,14 @@ export function FunnelView({
                             align="right"
                             onClick={() => toggleToolSort('calls')}
                           />
-                          <FunnelSortTh
-                            label={t('funnelColCoverage')}
-                            active={toolSort.col === 'coverage'}
-                            align="right"
-                            onClick={() => toggleToolSort('coverage')}
-                          />
+                          {!isSingleTrial && (
+                            <FunnelSortTh
+                              label={t('funnelColCoverage')}
+                              active={toolSort.col === 'coverage'}
+                              align="right"
+                              onClick={() => toggleToolSort('coverage')}
+                            />
+                          )}
                           <FunnelSortTh
                             label={t('funnelColErrorRate')}
                             active={toolSort.col === 'error_rate'}
@@ -758,6 +773,7 @@ export function FunnelView({
                             key={row.name}
                             row={row}
                             totalTrials={data.total_trials}
+                            isSingleTrial={isSingleTrial}
                             showColdStartCol={showColdStartCol}
                             expanded={expandedTool === row.name}
                             onToggleExpand={() =>
@@ -765,6 +781,7 @@ export function FunnelView({
                             }
                             onSearchCalls={() => handleSearchTool(row.name)}
                             onOpenTrial={onOpenTrial}
+                            onJumpToMsg={onJumpToMsg}
                           />
                         ))}
                       </tbody>
@@ -948,12 +965,14 @@ export function FunnelView({
                           align="right"
                           onClick={() => toggleDomainSort('cache_hits')}
                         />
-                        <FunnelSortTh
-                          label={t('funnelColTrials')}
-                          active={domainSort.col === 'trials'}
-                          align="right"
-                          onClick={() => toggleDomainSort('trials')}
-                        />
+                        {!isSingleTrial && (
+                          <FunnelSortTh
+                            label={t('funnelColTrials')}
+                            active={domainSort.col === 'trials'}
+                            align="right"
+                            onClick={() => toggleDomainSort('trials')}
+                          />
+                        )}
                         <FunnelSortTh
                           label={t('funnelColAvgLatency')}
                           active={domainSort.col === 'avg_duration_ms'}
@@ -975,12 +994,14 @@ export function FunnelView({
                         <NetDomainTableRow
                           key={dom.domain}
                           row={dom}
+                          isSingleTrial={isSingleTrial}
                           expanded={expandedDomain === dom.domain}
                           onToggleExpand={() =>
                             setExpandedDomain((cur) => (cur === dom.domain ? null : dom.domain))
                           }
                           onSearchDomain={() => handleSearchDomain(dom.domain)}
                           onOpenTrial={onOpenTrial}
+                          onJumpToMsg={onJumpToMsg}
                         />
                       ))}
                     </tbody>
@@ -990,8 +1011,8 @@ export function FunnelView({
             )}
           </div>
 
-          {/* 5. Breakdown By Axis Table (by_group) */}
-          {data.by_group.length > 0 && (
+          {/* 5. Breakdown By Axis Table (by_group — multi-trial mode only) */}
+          {!isSingleTrial && data.by_group.length > 0 && (
             <div className="surface-card overflow-hidden">
               <div className="px-4 py-2.5 border-b border-[var(--pt-border)] bg-[var(--pt-surface-2)] flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -1192,25 +1213,129 @@ function SampleTrialsStrip({
   );
 }
 
+function CallRefsPanel({
+  calls,
+  onJumpToMsg,
+}: {
+  calls: FunnelCallRef[];
+  onJumpToMsg?: (msgRef: string, convId?: string) => void;
+}) {
+  const { t } = useI18n();
+  const [onlyErrors, setOnlyErrors] = useState(false);
+  const errorCount = calls.filter((c) => c.is_error).length;
+  const shown = onlyErrors ? calls.filter((c) => c.is_error) : calls;
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[11px] font-semibold text-[var(--pt-text-muted)]">
+          {t('funnelCallLocations')} ({shown.length}/{calls.length})
+        </span>
+        {errorCount > 0 && (
+          <div className="inline-flex items-center rounded border border-[var(--pt-border)] bg-[var(--pt-surface)] p-0.5 text-[10.5px]">
+            <button
+              type="button"
+              onClick={() => setOnlyErrors(false)}
+              className={`px-2 py-0.5 rounded font-medium cursor-pointer ${
+                !onlyErrors
+                  ? 'bg-blue-600 text-white'
+                  : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
+              }`}
+            >
+              {t('funnelAllCallsFilter')} ({calls.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setOnlyErrors(true)}
+              className={`px-2 py-0.5 rounded font-medium cursor-pointer ${
+                onlyErrors
+                  ? 'bg-rose-600 text-white'
+                  : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
+              }`}
+            >
+              {t('funnelErrorsOnlyFilter')} ({errorCount})
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="max-h-56 overflow-y-auto divide-y divide-[var(--pt-border)]/60 rounded-md border border-[var(--pt-border)] bg-[var(--pt-surface)]">
+        {shown.map((c, idx) => (
+          <button
+            key={`${c.msg_ref}-${c.seq ?? idx}-${idx}`}
+            type="button"
+            onClick={() => c.msg_ref && onJumpToMsg?.(c.msg_ref, c.conv_id)}
+            className="w-full px-2.5 py-1.5 hover:bg-[var(--pt-surface-2)] flex items-center justify-between gap-2 text-left text-[11.5px] transition cursor-pointer"
+          >
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <span className="px-1.5 py-0 rounded bg-blue-600/10 text-blue-700 dark:text-blue-300 font-mono text-[10.5px] font-semibold shrink-0">
+                {c.turn ? `T${c.turn} · ` : ''}
+                {c.msg_ref}
+              </span>
+              {c.is_error ? (
+                <span className="px-1.5 py-0 rounded bg-rose-500/15 text-rose-700 dark:text-rose-300 font-mono text-[10px] font-semibold shrink-0">
+                  {c.exit_code !== undefined ? `exit ${c.exit_code}` : c.action || 'ERR'}
+                </span>
+              ) : c.action ? (
+                <span
+                  className={`px-1.5 py-0 rounded border font-mono text-[10px] shrink-0 ${actionBadgeTone(
+                    c.action,
+                    false
+                  )}`}
+                >
+                  {c.action}
+                </span>
+              ) : (
+                <span className="px-1.5 py-0 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-mono text-[10px] font-semibold shrink-0">
+                  OK
+                </span>
+              )}
+              <span className="font-mono text-[11px] text-[var(--pt-text-secondary)] truncate">
+                {c.preview || '—'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0 font-mono text-[10.5px] text-[var(--pt-text-muted)] tabular-nums">
+              {c.duration_ms && c.duration_ms > 0 ? (
+                <span>
+                  {c.is_estimated ? '~' : ''}
+                  {formatDuration(c.duration_ms)}
+                </span>
+              ) : null}
+              <span className="text-blue-600 dark:text-blue-400 font-sans font-medium">
+                {t('funnelJumpMsg')} →
+              </span>
+            </div>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function ToolFunnelTableRow({
   row,
   totalTrials,
+  isSingleTrial,
   showColdStartCol,
   expanded,
   onToggleExpand,
   onSearchCalls,
   onOpenTrial,
+  onJumpToMsg,
 }: {
   row: ToolFunnelRow;
   totalTrials: number;
+  isSingleTrial: boolean;
   showColdStartCol: boolean;
   expanded: boolean;
   onToggleExpand: () => void;
   onSearchCalls: () => void;
   onOpenTrial: (trialId: string) => void;
+  onJumpToMsg?: (msgRef: string, convId?: string) => void;
 }) {
   const { t } = useI18n();
-  const colSpan = showColdStartCol ? 10 : 9;
+  const baseCols = isSingleTrial ? 8 : 9;
+  const colSpan = showColdStartCol ? baseCols + 1 : baseCols;
 
   return (
     <Fragment>
@@ -1236,12 +1361,14 @@ function ToolFunnelTableRow({
         <td className="px-3 py-2 font-mono text-right tabular-nums font-semibold text-[var(--pt-text)]">
           {row.calls}
         </td>
-        <td className="px-3 py-2 font-mono text-right tabular-nums text-[var(--pt-text-secondary)]">
-          {row.trials_used}/{totalTrials}{' '}
-          <span className="text-[10.5px] text-[var(--pt-text-muted)]">
-            ({row.trial_coverage_pct.toFixed(0)}%)
-          </span>
-        </td>
+        {!isSingleTrial && (
+          <td className="px-3 py-2 font-mono text-right tabular-nums text-[var(--pt-text-secondary)]">
+            {row.trials_used}/{totalTrials}{' '}
+            <span className="text-[10.5px] text-[var(--pt-text-muted)]">
+              ({row.trial_coverage_pct.toFixed(0)}%)
+            </span>
+          </td>
+        )}
         <td
           className={`px-3 py-2 font-mono text-right tabular-nums ${
             row.error_rate_pct > 20
@@ -1306,7 +1433,14 @@ function ToolFunnelTableRow({
           </button>
         </td>
       </tr>
-      {expanded && row.sample_trials.length > 0 && (
+      {expanded && isSingleTrial && row.call_refs && row.call_refs.length > 0 && (
+        <tr className="bg-[var(--pt-surface-2)]/60">
+          <td colSpan={colSpan} className="px-4 py-2.5">
+            <CallRefsPanel calls={row.call_refs} onJumpToMsg={onJumpToMsg} />
+          </td>
+        </tr>
+      )}
+      {expanded && !isSingleTrial && row.sample_trials.length > 0 && (
         <tr className="bg-[var(--pt-surface-2)]/60">
           <td colSpan={colSpan} className="px-4 py-2.5">
             <SampleTrialsStrip trials={row.sample_trials} onOpenTrial={onOpenTrial} />
@@ -1319,18 +1453,23 @@ function ToolFunnelTableRow({
 
 function NetDomainTableRow({
   row,
+  isSingleTrial,
   expanded,
   onToggleExpand,
   onSearchDomain,
   onOpenTrial,
+  onJumpToMsg,
 }: {
   row: NetDomainFunnelRow;
+  isSingleTrial: boolean;
   expanded: boolean;
   onToggleExpand: () => void;
   onSearchDomain: () => void;
   onOpenTrial: (trialId: string) => void;
+  onJumpToMsg?: (msgRef: string, convId?: string) => void;
 }) {
   const { t } = useI18n();
+  const colSpan = isSingleTrial ? 9 : 10;
 
   return (
     <Fragment>
@@ -1373,9 +1512,11 @@ function NetDomainTableRow({
         <td className="px-3 py-2 font-mono text-right tabular-nums text-cyan-700 dark:text-cyan-300">
           {row.cache_hits}
         </td>
-        <td className="px-3 py-2 font-mono text-right tabular-nums text-[var(--pt-text-secondary)]">
-          {row.trials_count}
-        </td>
+        {!isSingleTrial && (
+          <td className="px-3 py-2 font-mono text-right tabular-nums text-[var(--pt-text-secondary)]">
+            {row.trials_count}
+          </td>
+        )}
         <td className="px-3 py-2 font-mono text-right tabular-nums text-[var(--pt-text-secondary)]">
           {row.avg_duration_ms > 0 ? formatDuration(row.avg_duration_ms) : '—'}
         </td>
@@ -1411,9 +1552,16 @@ function NetDomainTableRow({
           </button>
         </td>
       </tr>
-      {expanded && row.sample_trials.length > 0 && (
+      {expanded && isSingleTrial && row.call_refs && row.call_refs.length > 0 && (
         <tr className="bg-[var(--pt-surface-2)]/60">
-          <td colSpan={10} className="px-4 py-2.5">
+          <td colSpan={colSpan} className="px-4 py-2.5">
+            <CallRefsPanel calls={row.call_refs} onJumpToMsg={onJumpToMsg} />
+          </td>
+        </tr>
+      )}
+      {expanded && !isSingleTrial && row.sample_trials.length > 0 && (
+        <tr className="bg-[var(--pt-surface-2)]/60">
+          <td colSpan={colSpan} className="px-4 py-2.5">
             <SampleTrialsStrip trials={row.sample_trials} onOpenTrial={onOpenTrial} />
           </td>
         </tr>

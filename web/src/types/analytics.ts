@@ -153,6 +153,7 @@ export interface SearchRequest {
   case_sensitive?: boolean;
   dataset_ids?: string[];
   job_ids?: string[];
+  trial_ids?: string[];
   axes?: Record<string, string>;
   status?: string; // 'all' | 'passed' | 'failed' | 'issues' | ...
   roles?: string[];
@@ -219,6 +220,7 @@ export interface SearchResponse {
 export interface SearchPreset {
   id?: number; // monotonic nonce so repeated clicks on the same preset still trigger
   query?: string;
+  trial_id?: string;
   tool_name?: string;
   block_types?: string[];
   only_errors?: boolean;
@@ -234,6 +236,7 @@ export interface SearchPreset {
 export interface FunnelRequest {
   dataset_ids?: string[];
   job_ids?: string[];
+  trial_ids?: string[];
   filters?: Record<string, string>;
   group_by?: string;
 }
@@ -244,6 +247,19 @@ export interface FunnelTrialRef {
   display_status: DisplayStatus;
   count: number;
   errors?: number;
+}
+
+export interface FunnelCallRef {
+  conv_id: string;
+  msg_ref: string;
+  turn?: number;
+  seq?: number;
+  duration_ms?: number;
+  is_estimated?: boolean;
+  is_error?: boolean;
+  exit_code?: number;
+  action?: string;
+  preview?: string;
 }
 
 export interface UnusedToolStat {
@@ -269,6 +285,7 @@ export interface ToolFunnelRow {
   cold_start_ms: number;
   is_estimated?: boolean;
   sample_trials: FunnelTrialRef[];
+  call_refs?: FunnelCallRef[];
 }
 
 export interface ToolFunnelSummary {
@@ -307,6 +324,7 @@ export interface NetDomainFunnelRow {
   total_bytes: number;
   actions: string[];
   sample_trials: FunnelTrialRef[];
+  call_refs?: FunnelCallRef[];
 }
 
 export interface NetFunnelSummary {

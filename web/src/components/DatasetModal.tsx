@@ -3,7 +3,6 @@ import {
   X,
   FolderOpen,
   Upload,
-  Sparkles,
   Trash2,
   RefreshCw,
   CheckCircle2,
@@ -26,7 +25,6 @@ interface DatasetModalProps {
   onReloadDataset?: (id: string) => Promise<void>;
   reloadingDatasetId?: string | null;
   onDeleteDataset: (id: string) => Promise<void>;
-  onLoadDemo: () => Promise<void>;
 }
 
 const FORMAT_BADGE: Record<string, string> = {
@@ -49,7 +47,6 @@ export function DatasetModal({
   onReloadDataset,
   reloadingDatasetId = null,
   onDeleteDataset,
-  onLoadDemo,
 }: DatasetModalProps) {
   const { t } = useI18n();
   const [path, setPath] = useState('');
@@ -108,23 +105,6 @@ export function DatasetModal({
             <h2 className="m-0 text-[14px] font-bold text-[var(--pt-text)]">{t('manageDatasets')}</h2>
           </div>
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={async () => {
-                setBusy(true);
-                setError(null);
-                try {
-                  await onLoadDemo();
-                  onClose();
-                } finally {
-                  setBusy(false);
-                }
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-800 dark:text-amber-200 text-[11.5px] font-semibold transition cursor-pointer"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              {t('loadDemoData')}
-            </button>
             <button
               type="button"
               onClick={onClose}

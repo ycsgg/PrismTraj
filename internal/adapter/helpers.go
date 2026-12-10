@@ -364,11 +364,11 @@ func subtractIntervals(start, end time.Time, busy []timeInterval) int64 {
 }
 
 // inferToolDurationsFromLLMGaps resolves tool execution timings cleanly in priority order:
-// 1. Explicit tool_trace.jsonl spans (observed, never overridden or double-counted).
-// 2. Explicit measured wall times embedded inside tool_result payloads (observed).
-// 3. Net inter-turn gateway gap within the same conversation AFTER subtracting overlapping
-//    concurrent subagent/auxiliary LLM spans and NetDock proxy spans (marked IsEstimated=true).
-//    Multi-tool mixed turns are kept as whole-step timeline spans without dividing across tools.
+//  1. Explicit tool_trace.jsonl spans (observed, never overridden or double-counted).
+//  2. Explicit measured wall times embedded inside tool_result payloads (observed).
+//  3. Net inter-turn gateway gap within the same conversation AFTER subtracting overlapping
+//     concurrent subagent/auxiliary LLM spans and NetDock proxy spans (marked IsEstimated=true).
+//     Multi-tool mixed turns are kept as whole-step timeline spans without dividing across tools.
 func inferToolDurationsFromLLMGaps(rec *ir.TrialRecord) {
 	if rec == nil || rec.IR == nil || len(rec.RawSpans) == 0 {
 		return
@@ -558,6 +558,7 @@ func inferToolDurationsFromLLMGaps(rec *ir.TrialRecord) {
 							TS:          &tsCopy,
 							DurationMS:  or.durMS,
 							IsEstimated: false,
+							Synthetic:   true,
 							Cmd:         or.toolName,
 						})
 					}
@@ -626,6 +627,7 @@ func inferToolDurationsFromLLMGaps(rec *ir.TrialRecord) {
 						TS:          &tsCopy,
 						DurationMS:  netGapMS,
 						IsEstimated: true,
+						Synthetic:   true,
 						Cmd:         toolOrder[0],
 					})
 				}
@@ -639,19 +641,23 @@ func inferToolDurationsFromLLMGaps(rec *ir.TrialRecord) {
 }
 
 // buildToolStats aggregates tool call counts, error rates, and linked timings across all conversations.
+// Real tool_trace.jsonl spans (non-synthetic) are counted as individual invocations (including failed calls),
+// while synthetic timing annotations from enrichToolTimings only contribute duration metrics.
 func buildToolStats(tr *ir.TrialIR) {
 	type acc struct {
-		name        string
-		calls       int
-		timedTurns  int
-		errors      int
-		timeouts    int
-		totalMS     int64
-		coldStartMS int64
-		hasObserved bool
-		hasEstimate bool
-		refs        []string
-		refSeen     map[string]bool
+		name         string
+		llmCalls     int
+		llmErrors    int
+		spanCalls    int
+		spanErrors   int
+		spanTimeouts int
+		timedTurns   int
+		totalMS      int64
+		coldStartMS  int64
+		hasObserved  bool
+		hasEstimate  bool
+		refs         []string
+		refSeen      map[string]bool
 	}
 	statsMap := map[string]*acc{}
 	ensure := func(name string) *acc {
@@ -683,7 +689,7 @@ func buildToolStats(tr *ir.TrialIR) {
 							callIDToName[b.ToolCallID] = name
 						}
 						a := ensure(name)
-						a.calls++
+						a.llmCalls++
 						msgToolCalls[name]++
 						if !a.refSeen[msg.Ref] {
 							a.refSeen[msg.Ref] = true
@@ -696,7 +702,11 @@ func buildToolStats(tr *ir.TrialIR) {
 						}
 						if name != "" {
 							a := ensure(name)
-							a.errors++
+							a.llmErrors++
+							if !a.refSeen[msg.Ref] {
+								a.refSeen[msg.Ref] = true
+								a.refs = append(a.refs, msg.Ref)
+							}
 						}
 					}
 				}
@@ -711,28 +721,33 @@ func buildToolStats(tr *ir.TrialIR) {
 						name = sp.Pod
 					}
 					a := ensure(name)
-					if a.calls == 0 {
-						a.calls++
-					}
 					a.totalMS += sp.DurationMS
-					if sp.IsEstimated {
-						// One estimated span covers all calls to `name` in this turn.
-						cnt := msgToolCalls[name]
-						if cnt <= 0 {
-							cnt = 1
+					a.coldStartMS += sp.ColdStartMS
+
+					if sp.Synthetic {
+						if sp.IsEstimated {
+							// One estimated span covers all calls to `name` in this turn.
+							cnt := msgToolCalls[name]
+							if cnt <= 0 {
+								cnt = 1
+							}
+							a.timedTurns += cnt
+							a.hasEstimate = true
+						} else {
+							a.timedTurns++
+							a.hasObserved = true
 						}
-						a.timedTurns += cnt
-						a.hasEstimate = true
 					} else {
+						// Real tool_trace.jsonl invocation: every span (success or error) is 1 call.
+						a.spanCalls++
 						a.timedTurns++
 						a.hasObserved = true
-					}
-					a.coldStartMS += sp.ColdStartMS
-					if sp.TimedOut || (sp.ExitCode != nil && *sp.ExitCode == 124) {
-						a.timeouts++
-						a.errors++
-					} else if sp.ExitCode != nil && *sp.ExitCode != 0 {
-						a.errors++
+						if sp.TimedOut || (sp.ExitCode != nil && *sp.ExitCode == 124) {
+							a.spanTimeouts++
+							a.spanErrors++
+						} else if sp.ExitCode != nil && *sp.ExitCode != 0 {
+							a.spanErrors++
+						}
 					}
 					if !a.refSeen[msg.Ref] {
 						a.refSeen[msg.Ref] = true
@@ -743,29 +758,70 @@ func buildToolStats(tr *ir.TrialIR) {
 		}
 	}
 
+	resolveCounts := func(a *acc) (calls, errors, timeouts int) {
+		switch {
+		case a.spanCalls > 0 && a.llmCalls == 0:
+			calls = a.spanCalls
+			errors = a.spanErrors
+			timeouts = a.spanTimeouts
+		case a.llmCalls > 0 && a.spanCalls == 0:
+			calls = a.llmCalls
+			errors = a.llmErrors
+			if errors > calls {
+				calls = errors
+			}
+		case a.llmCalls > 0 && a.spanCalls > 0:
+			calls = a.llmCalls
+			if a.spanCalls > calls {
+				calls = a.spanCalls
+			}
+			errors = a.llmErrors
+			if a.spanErrors > errors {
+				errors = a.spanErrors
+			}
+			if errors > calls {
+				errors = calls
+			}
+			timeouts = a.spanTimeouts
+			if timeouts > errors {
+				timeouts = errors
+			}
+		default:
+			// Fallback if only llmErrors were recorded without a matching tool_use.
+			errors = a.llmErrors
+			calls = errors
+		}
+		return calls, errors, timeouts
+	}
+
 	// Sync call/error counts back into Tools declarations.
 	for i := range tr.Tools {
 		if a, ok := statsMap[tr.Tools[i].Name]; ok {
-			tr.Tools[i].CallCount = a.calls
-			tr.Tools[i].ErrorCount = a.errors
+			calls, errs, _ := resolveCounts(a)
+			tr.Tools[i].CallCount = calls
+			tr.Tools[i].ErrorCount = errs
 		}
 	}
 
 	out := make([]ir.ToolActivityStat, 0, len(statsMap))
 	for _, a := range statsMap {
+		calls, errs, timeouts := resolveCounts(a)
+		if calls == 0 {
+			continue
+		}
 		avg := 0.0
 		denom := a.timedTurns
 		if denom <= 0 {
-			denom = a.calls
+			denom = calls
 		}
 		if denom > 0 && a.totalMS > 0 {
 			avg = math.Round((float64(a.totalMS)/float64(denom))*10) / 10
 		}
 		out = append(out, ir.ToolActivityStat{
 			Name:        a.name,
-			Calls:       a.calls,
-			Errors:      a.errors,
-			Timeouts:    a.timeouts,
+			Calls:       calls,
+			Errors:      errs,
+			Timeouts:    timeouts,
 			TotalMS:     a.totalMS,
 			AvgMS:       avg,
 			ColdStartMS: a.coldStartMS,

@@ -194,3 +194,15 @@ func TestReplayCodexEmbeddedApplyPatchAndHeredoc(t *testing.T) {
 		t.Fatalf("expected /tmp/check.py created_then_deleted, got %q", tmp.Status)
 	}
 }
+
+func TestSafeWorkspaceFilePathBlocksTraversal(t *testing.T) {
+	ws := t.TempDir()
+	if _, ok := safeWorkspaceFilePath(ws, "src/main.go"); !ok {
+		t.Fatalf("expected valid relative path inside workspace")
+	}
+	for _, bad := range []string{"../secret.txt", "a/../../secret.txt", "/etc/passwd", ""} {
+		if _, ok := safeWorkspaceFilePath(ws, bad); ok {
+			t.Fatalf("expected traversal/invalid path %q to be rejected", bad)
+		}
+	}
+}

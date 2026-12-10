@@ -11,6 +11,7 @@ import (
 )
 
 func (s *Server) handleSearchPost(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req search.SearchRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid search request: "+err.Error())
@@ -36,6 +37,9 @@ func (s *Server) handleSearchGet(w http.ResponseWriter, r *http.Request) {
 	if ds := strings.TrimSpace(q.Get("dataset_id")); ds != "" {
 		req.DatasetIDs = strings.Split(ds, ",")
 	}
+	if tids := strings.TrimSpace(q.Get("trial_id")); tids != "" {
+		req.TrialIDs = strings.Split(tids, ",")
+	}
 	if roles := strings.TrimSpace(q.Get("role")); roles != "" {
 		req.Roles = strings.Split(roles, ",")
 	}
@@ -60,6 +64,7 @@ func (s *Server) handleSearchGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAnalyticsPareto(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req analytics.ParetoRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid pareto request: "+err.Error())
@@ -71,6 +76,7 @@ func (s *Server) handleAnalyticsPareto(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAnalyticsABCompare(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req analytics.ABCompareRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid ab-compare request: "+err.Error())
@@ -82,6 +88,7 @@ func (s *Server) handleAnalyticsABCompare(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleAnalyticsFunnel(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req analytics.FunnelRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid funnel request: "+err.Error())

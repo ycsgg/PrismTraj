@@ -69,6 +69,8 @@ func newZipPBSource(path string, zr *zip.Reader) *zipPBSource {
 	return &zipPBSource{path: path, files: m}
 }
 
+const maxZipEntryBytes = 256 << 20 // 256 MiB safety cap per zip entry
+
 func (z *zipPBSource) ReadFile(rel string) ([]byte, error) {
 	clean := strings.TrimPrefix(filepath.ToSlash(rel), "./")
 	f, ok := z.files[clean]
@@ -80,7 +82,14 @@ func (z *zipPBSource) ReadFile(rel string) ([]byte, error) {
 		return nil, err
 	}
 	defer rc.Close()
-	return io.ReadAll(rc)
+	data, err := io.ReadAll(io.LimitReader(rc, maxZipEntryBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxZipEntryBytes {
+		return nil, fmt.Errorf("zip entry %q exceeds %d MiB limit", clean, maxZipEntryBytes>>20)
+	}
+	return data, nil
 }
 
 func (z *zipPBSource) Exists(rel string) bool {

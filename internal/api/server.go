@@ -17,7 +17,11 @@ import (
 	"github.com/prismtraj/prismtraj/internal/webembed"
 )
 
-const Version = "0.1.0-m1"
+const (
+	Version          = "0.2.0"
+	maxJSONBodyBytes = 4 << 20   // 4 MiB for JSON API payloads
+	maxUploadBytes   = 512 << 20 // 512 MiB for archive uploads
+)
 
 // Server exposes the PrismTraj REST API and embedded React SPA.
 type Server struct {
@@ -96,6 +100,7 @@ func (s *Server) handleListDatasets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMountDataset(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var body struct {
 		Path  string `json:"path"`
 		Label string `json:"label"`
@@ -120,7 +125,8 @@ func (s *Server) handleMountDataset(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUploadDataset(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseMultipartForm(512 << 20); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+	if err := r.ParseMultipartForm(64 << 20); err != nil {
 		writeError(w, http.StatusBadRequest, "parse multipart upload: "+err.Error())
 		return
 	}
@@ -235,7 +241,7 @@ func (s *Server) handleTrialPerfetto(w http.ResponseWriter, r *http.Request) {
 	tl, _ := s.mgr.GetTimeline(id)
 	trace := timeline.BuildPerfettoTrace(rec, tl)
 
-	safeID := strings.ReplaceAll(id, `"`, "")
+	safeID := sanitizeDownloadFilename(id)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-perfetto.json"`, safeID))
 	w.WriteHeader(http.StatusOK)
@@ -349,4 +355,20 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
+}
+
+func sanitizeDownloadFilename(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "._")
+	if out == "" {
+		return "trial"
+	}
+	return out
 }

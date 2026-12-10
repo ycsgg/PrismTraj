@@ -148,11 +148,11 @@ type TrialIR struct {
 
 // Outcome holds grading / evaluation records associated with a trial.
 type Outcome struct {
-	DisplayStatus DisplayStatus  `json:"display_status"`
-	Reward        *Reward        `json:"reward,omitempty"`
-	Observations  []Observation  `json:"observations,omitempty"`
-	Comparisons   []Comparison   `json:"comparisons,omitempty"`
-	Deliverables  []Deliverable  `json:"deliverables,omitempty"`
+	DisplayStatus DisplayStatus `json:"display_status"`
+	Reward        *Reward       `json:"reward,omitempty"`
+	Observations  []Observation `json:"observations,omitempty"`
+	Comparisons   []Comparison  `json:"comparisons,omitempty"`
+	Deliverables  []Deliverable `json:"deliverables,omitempty"`
 }
 
 type Reward struct {
@@ -247,33 +247,33 @@ type Segment struct {
 
 // Message is a single normalized conversation turn/message.
 type Message struct {
-	Ref            string         `json:"ref"`
-	ConvID         string         `json:"conv_id"`
-	SegIdx         int            `json:"seg_idx"`
-	MsgIdx         int            `json:"msg_idx"`
-	Seq            int64          `json:"seq,omitempty"`
-	Turn           int            `json:"turn,omitempty"`
-	Role           string         `json:"role"`                    // system | user | assistant | tool
-	ProtocolRole   string         `json:"protocol_role,omitempty"` // original role before semantic reclassification
-	IsInjected     bool           `json:"is_injected,omitempty"`
-	IsAuxiliary    bool           `json:"is_auxiliary,omitempty"`
-	LossMask       *int           `json:"loss_mask,omitempty"`
+	Ref               string         `json:"ref"`
+	ConvID            string         `json:"conv_id"`
+	SegIdx            int            `json:"seg_idx"`
+	MsgIdx            int            `json:"msg_idx"`
+	Seq               int64          `json:"seq,omitempty"`
+	Turn              int            `json:"turn,omitempty"`
+	Role              string         `json:"role"`                    // system | user | assistant | tool
+	ProtocolRole      string         `json:"protocol_role,omitempty"` // original role before semantic reclassification
+	IsInjected        bool           `json:"is_injected,omitempty"`
+	IsAuxiliary       bool           `json:"is_auxiliary,omitempty"`
+	LossMask          *int           `json:"loss_mask,omitempty"`
 	TS                *time.Time     `json:"ts,omitempty"`
 	DurationMS        int64          `json:"duration_ms,omitempty"`
 	DurationEstimated bool           `json:"duration_estimated,omitempty"`
 	TTFTMS            int64          `json:"ttft_ms,omitempty"`
-	QueuedMS       int64          `json:"queued_ms,omitempty"`
-	TPS            float64        `json:"tps,omitempty"`
-	StopReason     string         `json:"stop_reason,omitempty"`
-	StatusCode     int            `json:"status_code,omitempty"`
-	Model          string         `json:"model,omitempty"`
-	Summary        string         `json:"summary"`
-	Usage          *MessageUsage  `json:"usage,omitempty"`
-	Blocks         []ContentBlock `json:"blocks"`
-	LinkedSpans    []LinkedSpan   `json:"linked_spans,omitempty"`
-	IssueIDs       []string       `json:"issue_ids,omitempty"`
-	HasFormatError bool           `json:"has_format_error,omitempty"`
-	RawRef         *RawRef        `json:"raw_ref,omitempty"`
+	QueuedMS          int64          `json:"queued_ms,omitempty"`
+	TPS               float64        `json:"tps,omitempty"`
+	StopReason        string         `json:"stop_reason,omitempty"`
+	StatusCode        int            `json:"status_code,omitempty"`
+	Model             string         `json:"model,omitempty"`
+	Summary           string         `json:"summary"`
+	Usage             *MessageUsage  `json:"usage,omitempty"`
+	Blocks            []ContentBlock `json:"blocks"`
+	LinkedSpans       []LinkedSpan   `json:"linked_spans,omitempty"`
+	IssueIDs          []string       `json:"issue_ids,omitempty"`
+	HasFormatError    bool           `json:"has_format_error,omitempty"`
+	RawRef            *RawRef        `json:"raw_ref,omitempty"`
 }
 
 type MessageUsage struct {
@@ -322,6 +322,7 @@ type LinkedSpan struct {
 	DurationMS    int64      `json:"duration_ms"`
 	ColdStartMS   int64      `json:"cold_start_ms,omitempty"`
 	IsEstimated   bool       `json:"is_estimated,omitempty"`
+	Synthetic     bool       `json:"-"` // internal: true when synthesized by enrichToolTimings (not a real tool_trace.jsonl invocation)
 	Pod           string     `json:"pod,omitempty"`
 	Cmd           string     `json:"cmd,omitempty"`
 	Args          []string   `json:"args,omitempty"`

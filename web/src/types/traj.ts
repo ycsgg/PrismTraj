@@ -485,7 +485,7 @@ export interface ChangesReport {
   full_patch: string;
 }
 
-export type ActiveTab = 'trace' | 'changes' | 'timeline' | 'raw';
+export type ActiveTab = 'trace' | 'changes' | 'timeline' | 'funnel' | 'raw';
 
 export interface PinnedTarget {
   conv_id: string;

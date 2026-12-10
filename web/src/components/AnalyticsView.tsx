@@ -45,7 +45,6 @@ import type {
   SearchPreset,
 } from '../types/analytics';
 import type { DatasetSummary } from '../types/traj';
-import type { DataMode } from '../api/client';
 import {
   formatCost,
   formatDuration,
@@ -56,7 +55,6 @@ import {
 interface AnalyticsViewProps {
   datasets: DatasetSummary[];
   activeDatasetId: string | null;
-  mode: DataMode;
   reloadToken?: number;
   subTab: AnalyticsSubTab;
   onSubTabChange: (tab: AnalyticsSubTab) => void;
@@ -301,7 +299,6 @@ type ABSortCol = 'wall' | 'cost' | 'turns' | 'score' | 'task';
 export function AnalyticsView({
   datasets,
   activeDatasetId,
-  mode,
   reloadToken = 0,
   subTab,
   onSubTabChange,
@@ -349,12 +346,12 @@ export function AnalyticsView({
     desc: true,
   });
 
-  // Reset axis initialization when dataset or mode changes
+  // Reset axis initialization when dataset changes
   useEffect(() => {
     setGroupByInitialized(false);
     setAxisFilters({});
     setSelectedPointId(null);
-  }, [activeDatasetId, scopeAllDatasets, mode]);
+  }, [activeDatasetId, scopeAllDatasets]);
 
   // Fetch Pareto (also provides available_axes & axis_values for A/B Compare)
   useEffect(() => {
@@ -399,7 +396,7 @@ export function AnalyticsView({
     return () => {
       cancelled = true;
     };
-  }, [scopedDatasetIds, groupBy, groupByInitialized, xMetric, yMetric, axisFilters, paretoMode, mode, reloadToken]);
+  }, [scopedDatasetIds, groupBy, groupByInitialized, xMetric, yMetric, axisFilters, paretoMode, reloadToken]);
 
   const availableAxes = paretoData?.available_axes ?? [];
   const axisValues = paretoData?.axis_values ?? {};
@@ -462,7 +459,7 @@ export function AnalyticsView({
     return () => {
       cancelled = true;
     };
-  }, [subTab, scopedDatasetIds, groupA, groupB, mode, reloadToken]);
+  }, [subTab, scopedDatasetIds, groupA, groupB, reloadToken]);
 
   // Pareto derived series (frontier sorted by X for crisp dashed polyline)
   const { frontierPoints, otherPoints } = useMemo(() => {
@@ -1214,7 +1211,6 @@ export function AnalyticsView({
               datasets={datasets}
               activeDatasetId={activeDatasetId}
               scopedDatasetIds={scopedDatasetIds}
-              mode={mode}
               reloadToken={reloadToken}
               onOpenTrial={onOpenTrial}
               onOpenSearchPreset={onOpenSearchPreset}

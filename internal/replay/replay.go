@@ -568,24 +568,27 @@ func BuildChangesReport(rec *ir.TrialRecord) *ChangesReport {
 
 		verifiedStatus := "unverified"
 		verifiedDiskContent := ""
-		if hasWorkspaceVerify && !strings.HasPrefix(p, "/") {
-			diskPath := filepath.Join(rec.WorkspaceDir, filepath.FromSlash(p))
-			diskBytes, err := os.ReadFile(diskPath)
-			if err == nil {
-				diskStr := strings.ReplaceAll(string(diskBytes), "\r\n", "\n")
-				if status == "deleted" || status == "created_then_deleted" {
-					verifiedStatus = "diverged"
-					verifiedDiskContent = diskStr
-				} else if vf.editCount > 0 {
-					if normalizeTrailingNL(diskStr) == normalizeTrailingNL(vf.currentContent) {
-						verifiedStatus = "verified"
-					} else {
-						verifiedStatus = "diverged"
-						verifiedDiskContent = diskStr
+		if hasWorkspaceVerify {
+			if diskPath, ok := safeWorkspaceFilePath(rec.WorkspaceDir, p); ok {
+				info, statErr := os.Lstat(diskPath)
+				if statErr == nil && info.Mode().IsRegular() && info.Size() <= maxWorkspaceVerifyBytes {
+					if diskBytes, err := os.ReadFile(diskPath); err == nil {
+						diskStr := strings.ReplaceAll(string(diskBytes), "\r\n", "\n")
+						if status == "deleted" || status == "created_then_deleted" {
+							verifiedStatus = "diverged"
+							verifiedDiskContent = diskStr
+						} else if vf.editCount > 0 {
+							if normalizeTrailingNL(diskStr) == normalizeTrailingNL(vf.currentContent) {
+								verifiedStatus = "verified"
+							} else {
+								verifiedStatus = "diverged"
+								verifiedDiskContent = diskStr
+							}
+						}
 					}
+				} else if os.IsNotExist(statErr) && (status == "deleted" || status == "created_then_deleted") {
+					verifiedStatus = "verified"
 				}
-			} else if os.IsNotExist(err) && (status == "deleted" || status == "created_then_deleted") {
-				verifiedStatus = "verified"
 			}
 		}
 
@@ -679,9 +682,9 @@ func normalizeFilePath(raw, cwd string) string {
 }
 
 var (
-	reLineNumPrefix    = regexp.MustCompile(`^\s*\d+(?:→|\t)`)
-	reCodexOutput      = regexp.MustCompile(`(?s)^Chunk ID:.*?\nOutput:\n(.*)$`)
-	reShellFailedExit  = regexp.MustCompile(`(?i)(?:Process exited with code|Exit code:?)\s+[1-9]\d*|Failed to find expected lines|apply_patch verification failed`)
+	reLineNumPrefix   = regexp.MustCompile(`^\s*\d+(?:→|\t)`)
+	reCodexOutput     = regexp.MustCompile(`(?s)^Chunk ID:.*?\nOutput:\n(.*)$`)
+	reShellFailedExit = regexp.MustCompile(`(?i)(?:Process exited with code|Exit code:?)\s+[1-9]\d*|Failed to find expected lines|apply_patch verification failed`)
 )
 
 func isToolResultFailed(content string, isErr bool) bool {
@@ -782,4 +785,26 @@ func intField(m map[string]any, keys ...string) int {
 		}
 	}
 	return 0
+}
+
+const maxWorkspaceVerifyBytes int64 = 4 << 20 // 4 MiB max file size for workspace verification
+
+// safeWorkspaceFilePath resolves rel inside wsDir and rejects absolute paths or ".." traversal.
+func safeWorkspaceFilePath(wsDir, rel string) (string, bool) {
+	if wsDir == "" || rel == "" || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "\\") {
+		return "", false
+	}
+	absWS, err := filepath.Abs(wsDir)
+	if err != nil {
+		return "", false
+	}
+	absTarget, err := filepath.Abs(filepath.Join(absWS, filepath.FromSlash(rel)))
+	if err != nil {
+		return "", false
+	}
+	relToWS, err := filepath.Rel(absWS, absTarget)
+	if err != nil || relToWS == "." || relToWS == ".." || strings.HasPrefix(relToWS, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return absTarget, true
 }

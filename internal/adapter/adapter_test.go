@@ -117,7 +117,7 @@ func buildTestPrismBenchZip(t *testing.T) string {
 			"input_tokens": 800, "output_tokens": 60, "cached_tokens": 0,
 			"cost_native": 0.001, "currency": "USD", "stop_reason": "end_turn", "status_code": 200,
 			"request": map[string]any{
-				"system": "You are a specialized recon subagent.",
+				"system":        "You are a specialized recon subagent.",
 				"tools_ref_seq": 1,
 				"messages": []any{
 					map[string]any{"role": "user", "parts": []any{map[string]any{"type": "text", "text": "Check dependencies"}}},
@@ -380,6 +380,59 @@ func TestToolDurationInferenceDedupeAndObservedWallTime(t *testing.T) {
 	// Mixed Read + Bash must NOT be arbitrarily divided in ToolStats
 	if statsByName["Read"].TotalMS != 0 || statsByName["Bash"].TotalMS != 0 {
 		t.Fatalf("expected mixed Read+Bash not split into per-tool totals, got Read=%+v Bash=%+v", statsByName["Read"], statsByName["Bash"])
+	}
+}
+
+func TestToolTraceSpanCallsAndErrorsNeverExceed100Pct(t *testing.T) {
+	exit0 := 0
+	exit1 := 1
+	tr := &ir.TrialIR{
+		Conversations: []ir.Conversation{
+			{
+				ID:     "main",
+				IsMain: true,
+				Segments: []ir.Segment{
+					{
+						Messages: []ir.Message{
+							{
+								Ref:  "m/0/1",
+								Turn: 1,
+								Role: "assistant",
+								Blocks: []ir.ContentBlock{
+									{Type: "tool_use", ToolCallID: "c1", ToolName: "exec_command"},
+								},
+								LinkedSpans: []ir.LinkedSpan{
+									// Synthetic timing span for exec_command must NOT inflate exec_command calls
+									{Stream: "tool", Seq: 100001, Cmd: "exec_command", DurationMS: 300, Synthetic: true},
+									// 3 real ToolDock invocations for pwn:python3 (1 ok, 2 failed) -> calls=3, errors=2 (66.7%)
+									{Stream: "tool", Seq: 1, Pod: "pwn", Cmd: "python3", DurationMS: 100, ExitCode: &exit0},
+									{Stream: "tool", Seq: 2, Pod: "pwn", Cmd: "python3", DurationMS: 200, ExitCode: &exit1},
+									{Stream: "tool", Seq: 3, Pod: "pwn", Cmd: "python3", DurationMS: 300, ExitCode: &exit1},
+									// 2 real invocations for re:ghidra, both failed -> calls=2, errors=2 (100%)
+									{Stream: "tool", Seq: 4, Pod: "re", Cmd: "ghidra", DurationMS: 500, ExitCode: &exit1},
+									{Stream: "tool", Seq: 5, Pod: "re", Cmd: "ghidra", DurationMS: 500, ExitCode: &exit1},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	buildToolStats(tr)
+	byName := map[string]ir.ToolActivityStat{}
+	for _, st := range tr.ToolStats {
+		byName[st.Name] = st
+	}
+	if got := byName["exec_command"]; got.Calls != 1 || got.Errors != 0 {
+		t.Fatalf("unexpected exec_command stats: %+v", got)
+	}
+	if got := byName["pwn:python3"]; got.Calls != 3 || got.Errors != 2 || got.TotalMS != 600 || got.AvgMS != 200 {
+		t.Fatalf("expected pwn:python3 calls=3 errors=2 total=600 avg=200, got %+v", got)
+	}
+	if got := byName["re:ghidra"]; got.Calls != 2 || got.Errors != 2 {
+		t.Fatalf("expected re:ghidra calls=2 errors=2, got %+v", got)
 	}
 }
 

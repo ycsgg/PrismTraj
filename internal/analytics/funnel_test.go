@@ -124,4 +124,11 @@ func TestComputeFunnelToolAndNetDock(t *testing.T) {
 	if len(resp.ByGroup) != 2 {
 		t.Fatalf("expected 2 groups, got %d", len(resp.ByGroup))
 	}
+
+	// Single-trial scope via TrialIDs
+	single := ComputeFunnel([]*ir.TrialRecord{rec1, rec2}, FunnelRequest{TrialIDs: []string{"t1"}})
+	if single.TotalTrials != 1 || single.ToolFunnel.TotalCalls != 6 || single.NetFunnel.TotalRequests != 2 {
+		t.Fatalf("unexpected single-trial funnel: trials=%d calls=%d net=%d",
+			single.TotalTrials, single.ToolFunnel.TotalCalls, single.NetFunnel.TotalRequests)
+	}
 }

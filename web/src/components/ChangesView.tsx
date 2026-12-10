@@ -43,7 +43,7 @@ import {
   pairSplitRows,
   type DiffHunkChunk,
 } from '../utils/format';
-import { buildUnifiedPatch } from '../mock/mockChanges';
+import { buildUnifiedPatch } from '../utils/diff';
 
 export interface ChangesViewProps {
   changes: ChangesReport | null;

@@ -3,14 +3,14 @@ import {
   MessageSquareText,
   FileDiff,
   Clock,
+  Wrench,
   Braces,
   ChevronLeft,
   ChevronRight,
   Database,
-  Sparkles,
   X,
 } from 'lucide-react';
-import { apiClient, type DataMode } from './api/client';
+import { apiClient } from './api/client';
 import { I18nProvider, useI18n } from './i18n';
 import type {
   ActiveTab,
@@ -49,6 +49,7 @@ import { TimelineView } from './components/TimelineView';
 import { RawJsonContent, RawJsonModal } from './components/RawJsonModal';
 import { DatasetModal } from './components/DatasetModal';
 import { AnalyticsView } from './components/AnalyticsView';
+import { FunnelView } from './components/FunnelView';
 import { CompareView } from './components/CompareView';
 import { SearchView } from './components/SearchView';
 
@@ -76,7 +77,7 @@ function readInitialUrlState() {
     at: p.get('at') || null,
     hl: p.get('hl') || '',
     q: p.get('q') || '',
-    tab: (tab === 'changes' || tab === 'timeline' || tab === 'raw' ? tab : 'trace') as ActiveTab,
+    tab: (tab === 'changes' || tab === 'timeline' || tab === 'funnel' || tab === 'raw' ? tab : 'trace') as ActiveTab,
     view,
     sub,
     trialA,
@@ -105,9 +106,7 @@ function PrismTrajApp() {
     }
   }, [dark]);
 
-  // Mode & Datasets
-  const [mode, setMode] = useState<DataMode>('mock');
-  const [liveAvailable, setLiveAvailable] = useState(false);
+  // Datasets
   const [datasets, setDatasets] = useState<DatasetSummary[]>([]);
   const [activeDatasetId, setActiveDatasetId] = useState<string | null>(initialUrl.current.ds);
   const [trials, setTrials] = useState<TrialSummary[]>([]);
@@ -198,15 +197,17 @@ function PrismTrajApp() {
     setActiveDatasetId(targetId);
   }, []);
 
-  // Bootstrap mode detection
+  // Bootstrap datasets from backend API
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const detected = await apiClient.detectMode();
-      if (cancelled) return;
-      setMode(detected.mode);
-      setLiveAvailable(detected.liveAvailable);
-      await refreshDatasets(initialUrl.current.ds);
+      try {
+        if (!cancelled) {
+          await refreshDatasets(initialUrl.current.ds);
+        }
+      } catch {
+        // backend unavailable; keep empty state
+      }
     })();
     return () => {
       cancelled = true;
@@ -246,7 +247,7 @@ function PrismTrajApp() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeDatasetId, mode, reloadTick]);
+  }, [activeDatasetId, reloadTick]);
 
   // Load active trial IR, timeline, raw
   useEffect(() => {
@@ -337,7 +338,7 @@ function PrismTrajApp() {
     return () => {
       cancelled = true;
     };
-  }, [activeTrialId, mode, pinnedTarget, reloadTick]);
+  }, [activeTrialId, pinnedTarget, reloadTick]);
 
   // Load active trial Code Changes lazily (non-blocking for fast Trace rendering)
   useEffect(() => {
@@ -362,12 +363,11 @@ function PrismTrajApp() {
     return () => {
       cancelled = true;
     };
-  }, [activeTrialId, mode, reloadTick]);
+  }, [activeTrialId, reloadTick]);
 
   // URL Deep-Link State Sync
   useEffect(() => {
     const params = new URLSearchParams();
-    if (mode === 'mock' && liveAvailable) params.set('mock', '1');
     if (activeDatasetId) params.set('ds', activeDatasetId);
     if (viewMode === 'search') {
       params.set('view', 'search');
@@ -397,8 +397,6 @@ function PrismTrajApp() {
     findQuery,
     searchQuery,
     activeTab,
-    mode,
-    liveAvailable,
     viewMode,
     analyticsSubTab,
     compareContext,
@@ -678,22 +676,6 @@ function PrismTrajApp() {
     }
   }, []);
 
-  const handleToggleMode = async () => {
-    const next: DataMode = mode === 'live' ? 'mock' : 'live';
-    apiClient.setMode(next);
-    setMode(next);
-    setAbGroupA({});
-    setAbGroupB({});
-    try {
-      await refreshDatasets(null);
-    } catch {
-      // Fallback back to mock if live API unreachable
-      apiClient.setMode('mock');
-      setMode('mock');
-      await refreshDatasets(null);
-    }
-  };
-
   const handleReloadDataset = useCallback(
     async (targetId?: string | null) => {
       const dsId = targetId ?? activeDatasetId;
@@ -731,8 +713,6 @@ function PrismTrajApp() {
       <TopBar
         activeDataset={activeDataset}
         datasetsCount={datasets.length}
-        mode={mode}
-        liveAvailable={liveAvailable}
         dark={dark}
         sidebarOpen={sidebarOpen}
         viewMode={viewMode}
@@ -748,7 +728,6 @@ function PrismTrajApp() {
         onReloadDataset={() => {
           void handleReloadDataset(activeDatasetId);
         }}
-        onToggleMode={() => void handleToggleMode()}
         onToggleDark={() => setDark((d) => !d)}
         onCopyLink={() => {
           navigator.clipboard?.writeText(window.location.href).catch(() => {});
@@ -769,7 +748,6 @@ function PrismTrajApp() {
           labelA={compareContext.labelA}
           labelB={compareContext.labelB}
           pair={compareContext.pair}
-          mode={mode}
           reloadToken={reloadTick}
           onBackToAB={() => {
             setAnalyticsSubTab('ab');
@@ -782,7 +760,6 @@ function PrismTrajApp() {
         <SearchView
           datasets={datasets}
           activeDatasetId={activeDatasetId}
-          mode={mode}
           reloadToken={reloadTick}
           initialQuery={searchQuery}
           initialPreset={searchPreset}
@@ -795,7 +772,6 @@ function PrismTrajApp() {
         <AnalyticsView
           datasets={datasets}
           activeDatasetId={activeDatasetId}
-          mode={mode}
           reloadToken={reloadTick}
           subTab={analyticsSubTab}
           onSubTabChange={setAnalyticsSubTab}
@@ -844,18 +820,6 @@ function PrismTrajApp() {
                     className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[12px] font-semibold transition cursor-pointer"
                   >
                     {t('manageDatasets')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      apiClient.resetMockDemo();
-                      setMode('mock');
-                      await refreshDatasets(null);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-500/40 bg-amber-500/12 text-amber-800 dark:text-amber-200 text-[12px] font-semibold transition cursor-pointer"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    {t('loadDemoData')}
                   </button>
                 </div>
               </div>
@@ -972,6 +936,18 @@ function PrismTrajApp() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => setActiveTab('funnel')}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+                        activeTab === 'funnel'
+                          ? 'bg-blue-600 text-white shadow-xs'
+                          : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
+                      }`}
+                    >
+                      <Wrench className="w-3.5 h-3.5" />
+                      {t('tabFunnel')}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setActiveTab('raw')}
                       className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
                         activeTab === 'raw'
@@ -1076,10 +1052,26 @@ function PrismTrajApp() {
                       onJumpToMsg={(ref) => jumpToMessageRef(ref)}
                       onExportPerfetto={() => {
                         if (activeTrialId) {
-                          void apiClient.downloadPerfettoTrace(activeTrialId, timeline);
+                          void apiClient.downloadPerfettoTrace(activeTrialId);
                         }
                       }}
                     />
+                  )}
+
+                  {activeTab === 'funnel' && (
+                    <div className="h-full overflow-y-auto p-4">
+                      <div className="max-w-[1440px] mx-auto">
+                        <FunnelView
+                          datasets={datasets}
+                          activeDatasetId={activeDatasetId}
+                          trialId={ir.summary.id}
+                          reloadToken={reloadTick}
+                          onOpenTrial={(tid) => void handleOpenTrialInWorkspace(tid)}
+                          onJumpToMsg={(ref, convId) => jumpToMessageRef(ref, convId)}
+                          onOpenSearchPreset={handleOpenSearchPreset}
+                        />
+                      </div>
+                    </div>
                   )}
 
                   {activeTab === 'raw' && (
@@ -1087,8 +1079,8 @@ function PrismTrajApp() {
                   )}
                 </div>
 
-                {/* Right Summary Panel (auto-hidden on Changes tab so PR diff gets full width) */}
-                {activeTab !== 'changes' && (
+                {/* Right Summary Panel (auto-hidden on Changes & Funnel tabs so Diff and Funnel tables get full width) */}
+                {activeTab !== 'changes' && activeTab !== 'funnel' && (
                   <div className="hidden lg:flex min-h-0">
                     <RightSummaryPanel
                       ir={ir}
@@ -1123,12 +1115,10 @@ function PrismTrajApp() {
         onSelectDataset={(id) => setActiveDatasetId(id)}
         onOpenLocalPath={async (path, label) => {
           const created = await apiClient.openLocalDataset(path, label);
-          setMode(apiClient.getMode());
           await refreshDatasets(created.id);
         }}
         onUploadFile={async (file) => {
           const created = await apiClient.uploadDataset(file);
-          setMode(apiClient.getMode());
           await refreshDatasets(created.id);
         }}
         onReloadDataset={async (id) => {
@@ -1138,11 +1128,6 @@ function PrismTrajApp() {
         onDeleteDataset={async (id) => {
           await apiClient.deleteDataset(id);
           await refreshDatasets(id === activeDatasetId ? null : activeDatasetId);
-        }}
-        onLoadDemo={async () => {
-          apiClient.resetMockDemo();
-          setMode('mock');
-          await refreshDatasets(null);
         }}
       />
 

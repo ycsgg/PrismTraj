@@ -40,6 +40,7 @@ export function RightSummaryPanel({
   onOpenChangesTab,
 }: RightSummaryPanelProps) {
   const { t } = useI18n();
+  const [toolCycleIdx, setToolCycleIdx] = useState<Record<string, number>>({});
   const statusStyle = getStatusClasses(ir.outcome.display_status);
   const reward = ir.outcome.reward;
 
@@ -336,11 +337,27 @@ export function RightSummaryPanel({
         defaultOpen
       >
         <div className="space-y-1">
-          {ir.tool_stats.map((st) => (
+          {ir.tool_stats.map((st) => {
+            const refs = st.msg_refs ?? [];
+            const nextIdx = refs.length > 0 ? (toolCycleIdx[st.name] ?? 0) % refs.length : 0;
+            const nextRef = refs[nextIdx];
+            return (
             <button
               key={st.name}
               type="button"
-              onClick={() => st.msg_refs[0] && onJumpToMsg(st.msg_refs[0])}
+              title={
+                nextRef
+                  ? `${t('funnelJumpMsg')} ${nextRef} (${nextIdx + 1}/${refs.length})`
+                  : undefined
+              }
+              onClick={() => {
+                if (!nextRef) return;
+                onJumpToMsg(nextRef);
+                setToolCycleIdx((prev) => ({
+                  ...prev,
+                  [st.name]: (nextIdx + 1) % refs.length,
+                }));
+              }}
               className="w-full px-2 py-1.5 rounded-md hover:bg-[var(--pt-surface-2)] border border-transparent hover:border-[var(--pt-border)] flex items-center justify-between gap-2 text-[11.5px] transition cursor-pointer"
             >
               <div className="flex items-center gap-1.5 min-w-0">
@@ -378,7 +395,8 @@ export function RightSummaryPanel({
                 )}
               </div>
             </button>
-          ))}
+            );
+          })}
         </div>
       </CollapsibleCard>
 

@@ -6,8 +6,6 @@ import {
   Link2,
   Check,
   Braces,
-  Radio,
-  Sparkles,
   PanelLeftClose,
   PanelLeftOpen,
   Keyboard,
@@ -18,14 +16,11 @@ import {
 } from 'lucide-react';
 import type { DatasetSummary } from '../types/traj';
 import type { AppViewMode } from '../types/analytics';
-import type { DataMode } from '../api/client';
 import { useI18n } from '../i18n';
 
 interface TopBarProps {
   activeDataset: DatasetSummary | null;
   datasetsCount: number;
-  mode: DataMode;
-  liveAvailable: boolean;
   dark: boolean;
   sidebarOpen: boolean;
   viewMode: AppViewMode;
@@ -34,7 +29,6 @@ interface TopBarProps {
   onOpenDatasets: () => void;
   reloadingDataset?: boolean;
   onReloadDataset?: () => void;
-  onToggleMode: () => void;
   onToggleDark: () => void;
   onCopyLink: () => void;
   onOpenRawModal: () => void;
@@ -44,8 +38,6 @@ interface TopBarProps {
 export function TopBar({
   activeDataset,
   datasetsCount,
-  mode,
-  liveAvailable,
   dark,
   sidebarOpen,
   viewMode,
@@ -54,7 +46,6 @@ export function TopBar({
   onOpenDatasets,
   reloadingDataset = false,
   onReloadDataset,
-  onToggleMode,
   onToggleDark,
   onCopyLink,
   onOpenRawModal,
@@ -211,30 +202,8 @@ export function TopBar({
           </div>
         </div>
 
-        {/* Right: Mode Switcher + Actions + i18n + Theme */}
+        {/* Right: Actions + i18n + Theme */}
         <div className="flex items-center gap-1.5 shrink-0">
-          {/* Mock Demo / Live API Switcher */}
-          <button
-            type="button"
-            onClick={onToggleMode}
-            title={mode === 'live' ? t('switchToMock') : t('switchToLive')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition cursor-pointer ${
-              mode === 'live'
-                ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                : 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-            }`}
-          >
-            {mode === 'live' ? (
-              <Radio className="w-3 h-3 text-emerald-500" />
-            ) : (
-              <Sparkles className="w-3 h-3 text-amber-500" />
-            )}
-            <span>{mode === 'live' ? t('liveApi') : t('mockDemo')}</span>
-            {mode === 'mock' && liveAvailable && (
-              <span className="hidden lg:inline text-[9.5px] opacity-80">· API ready</span>
-            )}
-          </button>
-
           <button
             type="button"
             onClick={onOpenRawModal}

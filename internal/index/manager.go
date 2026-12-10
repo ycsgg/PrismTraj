@@ -188,7 +188,16 @@ func (m *Manager) ReloadDataset(dsID string) (*ir.DatasetSummary, error) {
 		return nil, err
 	}
 	applyDatasetID(bundle, dsID)
-	return m.registerBundle(bundle), nil
+	return m.replaceExistingBundle(dsID, bundle)
+}
+
+func (m *Manager) replaceExistingBundle(dsID string, bundle *ir.DatasetBundle) (*ir.DatasetSummary, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.datasets[dsID]; !exists {
+		return nil, fmt.Errorf("%w: %s", ErrDatasetNotFound, dsID)
+	}
+	return m.registerBundleLocked(bundle), nil
 }
 
 func deriveUploadCanonicalKey(bundle *ir.DatasetBundle) string {
@@ -251,6 +260,10 @@ func applyDatasetID(bundle *ir.DatasetBundle, dsID string) {
 func (m *Manager) registerBundle(bundle *ir.DatasetBundle) *ir.DatasetSummary {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.registerBundleLocked(bundle)
+}
+
+func (m *Manager) registerBundleLocked(bundle *ir.DatasetBundle) *ir.DatasetSummary {
 
 	dsID := bundle.Summary.ID
 
@@ -326,14 +339,20 @@ func (m *Manager) ListDatasets() []ir.DatasetSummary {
 	return out
 }
 
-// DeleteDataset unmounts a dataset from memory.
+// DeleteDataset unmounts a dataset from memory and cleans up any cached upload archive on disk.
 func (m *Manager) DeleteDataset(dsID string) bool {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	b, ok := m.datasets[dsID]
 	if !ok {
+		m.mu.Unlock()
 		return false
+	}
+	var uploadToRemove string
+	if b.Summary.SourceKind == ir.SourceUpload {
+		uploadsPrefix := filepath.Join(m.cacheDir, "uploads") + string(os.PathSeparator)
+		if strings.HasPrefix(b.Summary.SourcePath, uploadsPrefix) {
+			uploadToRemove = b.Summary.SourcePath
+		}
 	}
 	for _, tr := range b.Trials {
 		delete(m.trials, tr.IR.Summary.ID)
@@ -349,6 +368,11 @@ func (m *Manager) DeleteDataset(dsID string) bool {
 		}
 	}
 	m.datasetOrder = filtered
+	m.mu.Unlock()
+
+	if uploadToRemove != "" {
+		_ = os.Remove(uploadToRemove)
+	}
 	return true
 }
 

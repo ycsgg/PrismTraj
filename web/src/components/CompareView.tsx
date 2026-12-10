@@ -10,7 +10,7 @@ import {
   Loader2,
   Layers,
 } from 'lucide-react';
-import { apiClient, type DataMode } from '../api/client';
+import { apiClient } from '../api/client';
 import { computeDivergenceFromIRs } from '../api/analyticsClient';
 import { useI18n } from '../i18n';
 import type { ABTaskPair, DivergenceInfo } from '../types/analytics';
@@ -30,7 +30,6 @@ interface CompareViewProps {
   labelA?: string;
   labelB?: string;
   pair?: ABTaskPair;
-  mode: DataMode;
   reloadToken?: number;
   onBackToAB: () => void;
   onOpenSingleTrial: (trialId: string) => void;
@@ -69,7 +68,6 @@ export function CompareView({
   labelA,
   labelB,
   pair,
-  mode,
   reloadToken = 0,
   onBackToAB,
   onOpenSingleTrial,
@@ -109,7 +107,7 @@ export function CompareView({
     return () => {
       cancelled = true;
     };
-  }, [trialIdA, trialIdB, mode, reloadToken]);
+  }, [trialIdA, trialIdB, reloadToken]);
 
   const divergence: DivergenceInfo | undefined = useMemo(() => {
     if (pair?.divergence) return pair.divergence;

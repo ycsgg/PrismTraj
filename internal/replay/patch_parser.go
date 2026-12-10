@@ -253,14 +253,14 @@ type shellFileOp struct {
 }
 
 var (
-	reCDPrefix       = regexp.MustCompile(`(?:^|&&|;)\s*cd\s+['"]?([^\s'"&;]+)['"]?`)
-	reHeredocStart1  = regexp.MustCompile(`(?:cat|tee)\s+(?:-[a-zA-Z]+\s+)*>\s*['"]?([^\s'"<>|;&]+)['"]?\s*<<-?\s*['"]?([A-Za-z0-9_]+)['"]?`)
-	reHeredocStart2  = regexp.MustCompile(`cat\s+<<-?\s*['"]?([A-Za-z0-9_]+)['"]?\s*>\s*['"]?([^\s'"<>|;&]+)['"]?`)
-	reSingleCatRead  = regexp.MustCompile(`^(?:cd\s+[^\s;&]+\s*&&\s*)?cat\s+(?:-n\s+)?['"]?([^\s'"|;&><]+)['"]?\s*$`)
-	reRemoveCmd      = regexp.MustCompile(`(?:^|&&|;)\s*rm\s+(?:-[a-zA-Z]+\s+)*([^\n;&|]+)`)
-	reMoveCmd        = regexp.MustCompile(`(?:^|&&|;)\s*mv\s+(?:-[a-zA-Z]+\s+)*['"]?([^\s'";&|]+)['"]?\s+['"]?([^\s'";&|]+)['"]?`)
-	reSedInPlace     = regexp.MustCompile(`(?:^|&&|;)\s*sed\s+-i(?:\s+''|\s+"")?\s+['"]([^'"]+)['"]\s+['"]?([^\s'";&|]+)['"]?`)
-	reSimpleEchoRed  = regexp.MustCompile(`(?:^|&&|;)\s*(?:printf|echo)\s+['"]([^'"]*)['"]\s*>\s*['"]?([^\s'"<>|;&]+)['"]?`)
+	reCDPrefix      = regexp.MustCompile(`(?:^|&&|;)\s*cd\s+['"]?([^\s'"&;]+)['"]?`)
+	reHeredocStart1 = regexp.MustCompile(`(?:cat|tee)\s+(?:-[a-zA-Z]+\s+)*>\s*['"]?([^\s'"<>|;&]+)['"]?\s*<<-?\s*['"]?([A-Za-z0-9_]+)['"]?`)
+	reHeredocStart2 = regexp.MustCompile(`cat\s+<<-?\s*['"]?([A-Za-z0-9_]+)['"]?\s*>\s*['"]?([^\s'"<>|;&]+)['"]?`)
+	reSingleCatRead = regexp.MustCompile(`^(?:cd\s+[^\s;&]+\s*&&\s*)?cat\s+(?:-n\s+)?['"]?([^\s'"|;&><]+)['"]?\s*$`)
+	reRemoveCmd     = regexp.MustCompile(`(?:^|&&|;)\s*rm\s+(?:-[a-zA-Z]+\s+)*([^\n;&|]+)`)
+	reMoveCmd       = regexp.MustCompile(`(?:^|&&|;)\s*mv\s+(?:-[a-zA-Z]+\s+)*['"]?([^\s'";&|]+)['"]?\s+['"]?([^\s'";&|]+)['"]?`)
+	reSedInPlace    = regexp.MustCompile(`(?:^|&&|;)\s*sed\s+-i(?:\s+''|\s+"")?\s+['"]([^'"]+)['"]\s+['"]?([^\s'";&|]+)['"]?`)
+	reSimpleEchoRed = regexp.MustCompile(`(?:^|&&|;)\s*(?:printf|echo)\s+['"]([^'"]*)['"]\s*>\s*['"]?([^\s'"<>|;&]+)['"]?`)
 )
 
 // ParseShellCommand extracts file operations from Bash / exec_command / run_command strings.

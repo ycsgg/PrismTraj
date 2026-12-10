@@ -25,6 +25,7 @@
 - **键盘流与跨轨迹固定（Pin）**：`j / k` 展开遍历、`← / →` 切换轨迹并保持固定消息位置、`⌘F` 跨折叠搜索、`⌘J` 三形态 Raw JSON 检视。
 - **按步代码改动回放（Changes）**：自动解析 `Write`、`Edit`、`apply_patch` 及常见 Shell 写入，提供 PR 风格文件树 + Unified/Split Diff，支持「本步改动 / 累计改动」切换、步进滑块回放、一键复制 `git apply` 补丁，以及与本地 `workspace/` 终态磁盘核验。
 - **耗时比例与 KV Cache 诊断**：拆解 Queue / TTFT / Decode / Tool Cold Start / Tool Exec / NetDock Proxy 六段耗时，绘制按对话追踪的 KV Cache 命中率曲线（标出 >30% 缓存骤降点），支持一键导出 Chrome Trace JSON 拖入 [ui.perfetto.dev](https://ui.perfetto.dev)。
+- **单轨迹网络与工具漏斗（Tools & Net）**：直接查看当前轨迹各工具调用次数、成功率/错误率、平均与 P95 耗时、未使用声明工具及 NetDock 域名审计，展开工具或域名行可按「全部 / 仅报错」直达对应消息位置。
 - **自动诊断（Issues）**：自动定位工具报错、超时、畸形 JSON 参数、网络拦截、API 错误与 KV Cache 击穿，点击直接跳到对应消息与原始记录。
 
 ### 3. 跨轨迹全文搜索（`⌘K`）
@@ -57,7 +58,7 @@ make build
 # 同时挂载多个路径
 ./bin/prismtraj --port 8430 ./run_v1.zip ./run_v2.zip ~/.codex/sessions/.../rollout.jsonl
 
-# 不传路径直接启动（支持页面内打开本地路径、拖拽上传或体验内置 Mock 演示数据）
+# 不传路径直接启动（支持页面内打开本地路径或拖拽上传归档/轨迹文件）
 ./bin/prismtraj --port 8430 --open
 ```
 
@@ -111,7 +112,7 @@ PrismTraj 采用开放接口设计，可零代码耦合接入外部评测系统�
 - `POST /api/v1/analytics/pareto` | `/ab-compare` | `/funnel` — 帕累托散点、A/B 检验与工具/网络漏斗
 
 ### URL 深链参数
-- 单条轨迹：`/?trial=<trial_id>&tab=trace`（`tab` 支持 `trace` | `changes` | `timeline` | `raw`，可选 `&conv=main&at=m/0/5&hl=keyword`）
+- 单条轨迹：`/?trial=<trial_id>&tab=trace`（`tab` 支持 `trace` | `changes` | `timeline` | `funnel` | `raw`，可选 `&conv=main&at=m/0/5&hl=keyword`）
 - 双轨并排对比：`/?view=compare&trialA=<idA>&trialB=<idB>`
 - 实验对比面板：`/?view=analytics&sub=pareto`（`sub` 支持 `pareto` | `ab` | `funnel`）
 - 全文搜索：`/?view=search&q=<keyword>`

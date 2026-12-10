@@ -21,6 +21,7 @@ type SearchRequest struct {
 	CaseSensitive bool              `json:"case_sensitive,omitempty"`
 	DatasetIDs    []string          `json:"dataset_ids,omitempty"`
 	JobIDs        []string          `json:"job_ids,omitempty"`
+	TrialIDs      []string          `json:"trial_ids,omitempty"`
 	Axes          map[string]string `json:"axes,omitempty"`
 	Status        string            `json:"status,omitempty"` // all | passed | failed | issues | ...
 	Roles         []string          `json:"roles,omitempty"`
@@ -251,6 +252,7 @@ func (e *Engine) Search(req SearchRequest) (*SearchResponse, error) {
 
 	dsSet := toSet(req.DatasetIDs)
 	jobSet := toSet(req.JobIDs)
+	trialSet := toSet(req.TrialIDs)
 	roleSet := toLowerSet(req.Roles)
 	blockSet := toLowerSet(req.BlockTypes)
 	toolSet := toLowerSet(req.ToolNames)
@@ -319,6 +321,9 @@ func (e *Engine) Search(req SearchRequest) (*SearchResponse, error) {
 			continue
 		}
 		if len(jobSet) > 0 && !jobSet[d.jobID] {
+			continue
+		}
+		if len(trialSet) > 0 && !trialSet[d.trialID] {
 			continue
 		}
 		if !matchesStatus(d, statusFilter) {
