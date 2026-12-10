@@ -98,8 +98,6 @@ export const MessageRow = React.memo(function MessageRow({
     <div
       data-msg-ref={message.ref}
       className={`rounded-lg border transition-colors ${
-        !expanded ? 'pt-msg-row-collapsed' : ''
-      } ${
         isJumpTarget ? 'pt-jump-flash' : ''
       } ${
         selected

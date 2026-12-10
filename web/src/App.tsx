@@ -169,7 +169,7 @@ function PrismTrajApp() {
 
   const [activeTab, setActiveTab] = useState<ActiveTab>(initialUrl.current.tab);
   const [activeConvId, setActiveConvId] = useState<string>(initialUrl.current.conv || 'main');
-  const [expandedRefs, setExpandedRefs] = useState<Set<string>>(() => new Set(['m/0/2', 'm/1/1']));
+  const [expandedRefs, setExpandedRefs] = useState<Set<string>>(() => new Set());
   const [selectedRef, setSelectedRef] = useState<string | null>(initialUrl.current.at);
   const [jumpTargetRef, setJumpTargetRef] = useState<string | null>(null);
   const [pinnedTarget, setPinnedTarget] = useState<PinnedTarget | null>(null);
@@ -304,9 +304,8 @@ function PrismTrajApp() {
             setJumpTargetRef(pendingJump.msgRef);
             setTimeout(() => setJumpTargetRef(null), 950);
           } else {
-            const firstRef = targetConv?.segments[0]?.messages[0]?.ref ?? null;
-            setExpandedRefs(firstRef ? new Set([firstRef]) : new Set());
-            setSelectedRef(firstRef);
+            setExpandedRefs(new Set());
+            setSelectedRef(null);
           }
           pendingJumpRef.current = null;
         } else if (pinnedTargetRef.current) {
@@ -339,18 +338,8 @@ function PrismTrajApp() {
           initialUrl.current.at = null;
         } else {
           if (mainConv) setActiveConvId(mainConv.id);
-          // Default: expand first diagnostic message or first Edit/Bash assistant turn for immediate rich inspection
-          const convMsgs = mainConv?.segments.flatMap((s) => s.messages) ?? [];
-          const defaultExpand = new Set<string>();
-          const firstEditOrDiag = convMsgs.find(
-            (m) =>
-              (m.issue_ids && m.issue_ids.length > 0) ||
-              m.blocks.some((b) => b.type === 'tool_use' && (b.tool_name === 'Edit' || b.tool_name === 'Bash'))
-          );
-          if (firstEditOrDiag) defaultExpand.add(firstEditOrDiag.ref);
-          else if (convMsgs[1]) defaultExpand.add(convMsgs[1].ref);
-          setExpandedRefs(defaultExpand);
-          setSelectedRef(firstEditOrDiag?.ref ?? convMsgs[0]?.ref ?? null);
+          setExpandedRefs(new Set());
+          setSelectedRef(null);
         }
       } finally {
         if (!cancelled) setLoadingTrial(false);

@@ -349,16 +349,7 @@ function CompareTracePane({
   const [activeConvId, setActiveConvId] = useState<string>(mainConv?.id ?? 'main');
   const [selectedRef, setSelectedRef] = useState<string | null>(divergenceMsgRef ?? null);
   const [jumpTargetRef, setJumpTargetRef] = useState<string | null>(null);
-  const [expandedRefs, setExpandedRefs] = useState<Set<string>>(() => {
-    const initial = new Set<string>();
-    if (divergenceMsgRef) {
-      initial.add(divergenceMsgRef);
-    } else {
-      const msgs = mainConv?.segments.flatMap((s) => s.messages) ?? [];
-      if (msgs[1]) initial.add(msgs[1].ref);
-    }
-    return initial;
-  });
+  const [expandedRefs, setExpandedRefs] = useState<Set<string>>(() => new Set());
 
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -377,14 +368,7 @@ function CompareTracePane({
   useEffect(() => {
     const mc = ir.conversations.find((c) => c.is_main) ?? ir.conversations[0];
     setActiveConvId(mc?.id ?? 'main');
-    const nextExp = new Set<string>();
-    if (divergenceMsgRef) {
-      nextExp.add(divergenceMsgRef);
-    } else {
-      const msgs = mc?.segments.flatMap((s) => s.messages) ?? [];
-      if (msgs[1]) nextExp.add(msgs[1].ref);
-    }
-    setExpandedRefs(nextExp);
+    setExpandedRefs(new Set());
     setSelectedRef(divergenceMsgRef ?? null);
   }, [ir, divergenceMsgRef]);
 

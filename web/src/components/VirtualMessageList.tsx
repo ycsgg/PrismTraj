@@ -282,17 +282,60 @@ export const VirtualMessageList = forwardRef<VirtualMessageListHandle, VirtualMe
       return itemObserverRef.current;
     }, []);
 
-    // Cleanup ResizeObserver & pending rAFs on unmount
+    const measureRafRef = useRef<number | null>(null);
+    const scheduleMeasureFlush = useCallback(() => {
+      if (measureRafRef.current !== null) return;
+      measureRafRef.current = requestAnimationFrame(() => {
+        measureRafRef.current = null;
+        setMeasureVersion((v) => v + 1);
+      });
+    }, []);
+
+    const remeasureMountedSlots = useCallback(() => {
+      const heights = heightsRef.current;
+      const curItems = itemsRef.current;
+      let anyChanged = false;
+      for (const [el, meta] of elMetaRef.current.entries()) {
+        const measured = el.getBoundingClientRect().height;
+        if (measured <= 0) continue;
+        const rounded = Math.round(measured * 2) / 2;
+        const item = curItems[meta.index];
+        const fallback =
+          item?.type === 'segment_divider'
+            ? ESTIMATED_DIVIDER_HEIGHT
+            : ESTIMATED_MESSAGE_HEIGHT;
+        const oldHeight = heights.get(meta.cacheKey) ?? fallback;
+        if (Math.abs(rounded - oldHeight) >= 0.5) {
+          heights.set(meta.cacheKey, rounded);
+          anyChanged = true;
+        }
+      }
+      if (anyChanged) {
+        setMeasureVersion((v) => v + 1);
+      }
+    }, []);
+
+    // Cleanup ResizeObserver & pending rAFs on unmount (StrictMode-safe: re-observes mounted slots on re-mount)
     useEffect(() => {
+      const ro = getItemObserver();
+      if (ro && elMetaRef.current.size > 0) {
+        for (const el of elMetaRef.current.keys()) {
+          ro.observe(el);
+        }
+        remeasureMountedSlots();
+      }
       return () => {
         cancelPendingJump();
+        if (measureRafRef.current !== null) {
+          cancelAnimationFrame(measureRafRef.current);
+          measureRafRef.current = null;
+        }
         if (itemObserverRef.current) {
           itemObserverRef.current.disconnect();
           itemObserverRef.current = null;
         }
-        elMetaRef.current.clear();
       };
-    }, [cancelPendingJump]);
+    }, [cancelPendingJump, getItemObserver, remeasureMountedSlots]);
 
     // Observe scroll container size (viewportHeight & width changes)
     useLayoutEffect(() => {
@@ -311,9 +354,11 @@ export const VirtualMessageList = forwardRef<VirtualMessageListHandle, VirtualMe
             Math.abs(width - lastContainerWidthRef.current) > 8
           ) {
             // Container width changed meaningfully (e.g. sidebar toggled / window resized);
-            // clear cached heights so mounted rows re-measure at the new line wrapping.
+            // clear stale off-screen heights, then immediately re-measure all currently mounted slots
+            // so visible rows never fall back to the 44px estimate when ResizeObserver doesn't re-fire.
             heightsRef.current.clear();
-            setMeasureVersion((v) => v + 1);
+            remeasureMountedSlots();
+            scheduleMeasureFlush();
           }
           lastContainerWidthRef.current = width;
         }
@@ -343,7 +388,7 @@ export const VirtualMessageList = forwardRef<VirtualMessageListHandle, VirtualMe
       });
       ro.observe(container);
       return () => ro.disconnect();
-    }, []);
+    }, [remeasureMountedSlots, scheduleMeasureFlush]);
 
     const handleBindElement = useCallback(
       (
@@ -360,9 +405,25 @@ export const VirtualMessageList = forwardRef<VirtualMessageListHandle, VirtualMe
         if (el) {
           elMetaRef.current.set(el, { index, cacheKey });
           ro?.observe(el);
+          // Synchronously capture initial/toggled height so non-manual expansions
+          // (deep-link ?at=, search jump, Expand All) never overlap waiting for ResizeObserver.
+          const measured = el.getBoundingClientRect().height;
+          if (measured > 0) {
+            const rounded = Math.round(measured * 2) / 2;
+            const item = itemsRef.current[index];
+            const fallback =
+              item?.type === 'segment_divider'
+                ? ESTIMATED_DIVIDER_HEIGHT
+                : ESTIMATED_MESSAGE_HEIGHT;
+            const oldHeight = heightsRef.current.get(cacheKey) ?? fallback;
+            if (Math.abs(rounded - oldHeight) >= 0.5) {
+              heightsRef.current.set(cacheKey, rounded);
+              scheduleMeasureFlush();
+            }
+          }
         }
       },
-      [getItemObserver]
+      [getItemObserver, scheduleMeasureFlush]
     );
 
     const handleScroll = useCallback(() => {
@@ -516,7 +577,7 @@ export const VirtualMessageList = forwardRef<VirtualMessageListHandle, VirtualMe
         if (item.type === 'segment_divider') {
           visibleNodes.push(
             <VirtualSlot
-              key={item.key}
+              key={`${resetKey}:${item.key}`}
               index={i}
               cacheKey={item.key}
               offsetTop={offsets[i]}
@@ -530,7 +591,7 @@ export const VirtualMessageList = forwardRef<VirtualMessageListHandle, VirtualMe
           const cacheKey = `${item.key}:${expandedRefs.has(item.message.ref) ? 'e' : 'c'}`;
           visibleNodes.push(
             <VirtualSlot
-              key={item.key}
+              key={`${resetKey}:${item.key}`}
               index={i}
               cacheKey={cacheKey}
               offsetTop={offsets[i]}
