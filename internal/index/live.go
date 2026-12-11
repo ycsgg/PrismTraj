@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -224,7 +225,7 @@ func (m *Manager) ReloadTrials(dsID string, changedRawIDs, addedRawIDs, removedR
 	bundle.Trials = newTrials
 
 	// Recompute totals across bundle.Trials and allocate fresh Jobs slice & FileTree.
-	var passedCount, failedCount int
+	var passedCount, failedCount, evaluatedCount int
 	var totalCost float64
 	currency := ""
 	for _, tr := range bundle.Trials {
@@ -234,6 +235,8 @@ func (m *Manager) ReloadTrials(dsID string, changedRawIDs, addedRawIDs, removedR
 			passedCount++
 		case ir.StatusFailed, ir.StatusAbandoned:
 			failedCount++
+		case ir.StatusEvaluated:
+			evaluatedCount++
 		}
 		totalCost += sum.Metrics.CostNative
 		if sum.Metrics.Currency != "" {
@@ -273,12 +276,14 @@ func (m *Manager) ReloadTrials(dsID string, changedRawIDs, addedRawIDs, removedR
 			newJobs[0].TrialCount = len(bundle.Trials)
 			newJobs[0].PassedCount = passedCount
 			newJobs[0].FailedCount = failedCount
+			newJobs[0].EvaluatedCount = evaluatedCount
 		}
 		bundle.Jobs = newJobs
 	} else if jobSummary.ID != "" {
 		jobSummary.TrialCount = len(bundle.Trials)
 		jobSummary.PassedCount = passedCount
 		jobSummary.FailedCount = failedCount
+		jobSummary.EvaluatedCount = evaluatedCount
 		bundle.Jobs = []ir.JobSummary{jobSummary}
 	}
 
@@ -286,6 +291,7 @@ func (m *Manager) ReloadTrials(dsID string, changedRawIDs, addedRawIDs, removedR
 	bundle.Summary.TrialCount = len(bundle.Trials)
 	bundle.Summary.PassedCount = passedCount
 	bundle.Summary.FailedCount = failedCount
+	bundle.Summary.EvaluatedCount = evaluatedCount
 	bundle.Summary.TotalCostNative = math.Round(totalCost*1000000) / 1000000
 	bundle.Summary.Currency = currency
 	bundle.Summary.LoadedAt = time.Now().UTC()
@@ -450,14 +456,15 @@ func readTrialsJSONLLines(path string) map[string]string {
 	return out
 }
 
-func snapshotSingleFile(path string, format ir.FormatKind) [4]fileStamp {
-	var st [4]fileStamp
+func snapshotSingleFile(path string, format ir.FormatKind) [5]fileStamp {
+	var st [5]fileStamp
 	st[0] = statFile(path)
 	if format == ir.FormatPrismBenchV1 {
 		dir := filepath.Dir(path)
 		st[1] = statFile(filepath.Join(dir, "tool_trace.jsonl"))
 		st[2] = statFile(filepath.Join(dir, "net_trace.jsonl"))
 		st[3] = statFile(filepath.Join(dir, "reward.json"))
+		st[4] = statFile(filepath.Join(dir, "observations.jsonl"))
 	}
 	return st
 }
@@ -510,20 +517,21 @@ func genericSnapshotsEqual(a, b map[string]fileStamp) bool {
 }
 
 type trialFingerprint struct {
-	turns        int
-	msgCount     int
-	status       ir.DisplayStatus
-	hasScore     bool
-	score        float64
-	hasPassed    bool
-	passed       bool
-	cost         float64
-	obsCount     int
-	cmpCount     int
-	dlvCount     int
-	issueCount   int
-	inputTokens  int
-	outputTokens int
+	turns         int
+	msgCount      int
+	status        ir.DisplayStatus
+	hasScore      bool
+	score         float64
+	hasPassed     bool
+	passed        bool
+	cost          float64
+	obsCount      int
+	cmpCount      int
+	dlvCount      int
+	issueCount    int
+	inputTokens   int
+	outputTokens  int
+	outcomeDigest [32]byte
 }
 
 func makeTrialFingerprint(rec *ir.TrialRecord) trialFingerprint {
@@ -550,6 +558,17 @@ func makeTrialFingerprint(rec *ir.TrialRecord) trialFingerprint {
 	if s.Passed != nil {
 		fp.hasPassed = true
 		fp.passed = *s.Passed
+	}
+	if rec.IR.Outcome.Reward != nil || len(rec.IR.Outcome.Observations) > 0 {
+		if raw, err := json.Marshal(struct {
+			Reward       *ir.Reward       `json:"reward,omitempty"`
+			Observations []ir.Observation `json:"observations,omitempty"`
+		}{
+			Reward:       rec.IR.Outcome.Reward,
+			Observations: rec.IR.Outcome.Observations,
+		}); err == nil {
+			fp.outcomeDigest = sha256.Sum256(raw)
+		}
 	}
 	return fp
 }
@@ -612,7 +631,7 @@ type datasetWatcher struct {
 
 	// Owned exclusively by runDatasetWatcher goroutine after init
 	pbSnap   pbDirSnapshot
-	fileSnap [4]fileStamp
+	fileSnap [5]fileStamp
 	dirSnap  map[string]fileStamp
 }
 

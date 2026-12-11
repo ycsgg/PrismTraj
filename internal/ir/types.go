@@ -1,7 +1,10 @@
 package ir
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"time"
 )
 
@@ -34,6 +37,7 @@ type DisplayStatus string
 const (
 	StatusPassed            DisplayStatus = "passed"
 	StatusFailed            DisplayStatus = "failed"
+	StatusEvaluated         DisplayStatus = "evaluated"
 	StatusPendingEvaluation DisplayStatus = "pending_evaluation"
 	StatusAbandoned         DisplayStatus = "abandoned"
 	StatusRunning           DisplayStatus = "running"
@@ -61,6 +65,7 @@ type DatasetSummary struct {
 	TrialCount      int        `json:"trial_count"`
 	PassedCount     int        `json:"passed_count"`
 	FailedCount     int        `json:"failed_count"`
+	EvaluatedCount  int        `json:"evaluated_count,omitempty"`
 	TotalCostNative float64    `json:"total_cost_native"`
 	Currency        string     `json:"currency"`
 	LoadedAt        time.Time  `json:"loaded_at"`
@@ -78,6 +83,7 @@ type JobSummary struct {
 	TrialCount     int       `json:"trial_count"`
 	PassedCount    int       `json:"passed_count"`
 	FailedCount    int       `json:"failed_count"`
+	EvaluatedCount int       `json:"evaluated_count,omitempty"`
 	AxesOrder      []string  `json:"axes_order,omitempty"`
 }
 
@@ -104,10 +110,12 @@ type TrialSummary struct {
 	Axes          map[string]string   `json:"axes"`
 	Mounted       map[string][]string `json:"mounted,omitempty"`
 	ModelSlots    map[string]string   `json:"model_slots,omitempty"`
-	DisplayStatus DisplayStatus       `json:"display_status"`
-	Score         *float64            `json:"score,omitempty"`
-	Passed        *bool               `json:"passed,omitempty"`
-	IssueCount    int                 `json:"issue_count"`
+	DisplayStatus      DisplayStatus       `json:"display_status"`
+	Score              *float64            `json:"score,omitempty"`
+	Passed             *bool               `json:"passed,omitempty"`
+	PrimaryMetric      string              `json:"primary_metric,omitempty"`
+	PrimaryMetricValue *MetricValue        `json:"primary_metric_value,omitempty"`
+	IssueCount         int                 `json:"issue_count"`
 	Metrics       TrialMetrics        `json:"metrics"`
 	StartedAt     *time.Time          `json:"started_at,omitempty"`
 	FinishedAt    *time.Time          `json:"finished_at,omitempty"`
@@ -160,27 +168,252 @@ type Outcome struct {
 	Deliverables  []Deliverable `json:"deliverables,omitempty"`
 }
 
+// MetricValue represents a single strongly-typed evaluation metric value
+// supporting bool, number, category, and text primitives with optional inline metadata.
+// Custom UnmarshalJSON accepts both bare JSON primitives (true, 2.41, "none") and
+// structured objects ({"kind":"number","number":2.41,"unit":"x"} or {"value":2.41,"unit":"x"}).
+type MetricValue struct {
+	Kind        string   `json:"kind"` // "bool" | "number" | "category" | "text"
+	Bool        *bool    `json:"bool,omitempty"`
+	Number      *float64 `json:"number,omitempty"`
+	Text        string   `json:"text,omitempty"`
+	Unit        string   `json:"unit,omitempty"`
+	Direction   string   `json:"direction,omitempty"` // "higher" | "lower" | "none"
+	Baseline    *float64 `json:"baseline,omitempty"`
+	Min         *float64 `json:"min,omitempty"`
+	Max         *float64 `json:"max,omitempty"`
+	IsGate      bool     `json:"is_gate,omitempty"`
+	EvaluatorID string   `json:"evaluator_id,omitempty"`
+}
+
+// BoolMetric constructs a boolean MetricValue.
+func BoolMetric(v bool) MetricValue {
+	b := v
+	return MetricValue{Kind: "bool", Bool: &b}
+}
+
+// NumberMetric constructs a numeric MetricValue.
+func NumberMetric(v float64) MetricValue {
+	n := v
+	return MetricValue{Kind: "number", Number: &n}
+}
+
+// CategoryMetric constructs a categorical MetricValue.
+func CategoryMetric(v string) MetricValue {
+	return MetricValue{Kind: "category", Text: v}
+}
+
+// TextMetric constructs a free-text MetricValue.
+func TextMetric(v string) MetricValue {
+	return MetricValue{Kind: "text", Text: v}
+}
+
+// MarshalJSON always emits a structured JSON object with `kind` and typed value field
+// so downstream Go, TypeScript, and Python consumers observe a consistent schema.
+func (m MetricValue) MarshalJSON() ([]byte, error) {
+	type metricValueWire struct {
+		Kind        string   `json:"kind"`
+		Bool        *bool    `json:"bool,omitempty"`
+		Number      *float64 `json:"number,omitempty"`
+		Text        string   `json:"text,omitempty"`
+		Unit        string   `json:"unit,omitempty"`
+		Direction   string   `json:"direction,omitempty"`
+		Baseline    *float64 `json:"baseline,omitempty"`
+		Min         *float64 `json:"min,omitempty"`
+		Max         *float64 `json:"max,omitempty"`
+		IsGate      bool     `json:"is_gate,omitempty"`
+		EvaluatorID string   `json:"evaluator_id,omitempty"`
+	}
+	w := metricValueWire{
+		Kind:        strings.ToLower(strings.TrimSpace(m.Kind)),
+		Bool:        m.Bool,
+		Number:      m.Number,
+		Text:        m.Text,
+		Unit:        m.Unit,
+		Direction:   m.Direction,
+		Baseline:    m.Baseline,
+		Min:         m.Min,
+		Max:         m.Max,
+		IsGate:      m.IsGate,
+		EvaluatorID: m.EvaluatorID,
+	}
+	if w.Kind == "" {
+		switch {
+		case w.Bool != nil:
+			w.Kind = "bool"
+		case w.Number != nil:
+			w.Kind = "number"
+		case w.Text != "":
+			w.Kind = "text"
+		}
+	}
+	return json.Marshal(w)
+}
+
+// UnmarshalJSON decodes either a bare JSON primitive (bool, number, string) or a
+// structured MetricValue object (canonical or {"value": ...} shorthand).
+func (m *MetricValue) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*m = MetricValue{}
+		return nil
+	}
+
+	switch trimmed[0] {
+	case 't', 'f':
+		var b bool
+		if err := json.Unmarshal(trimmed, &b); err != nil {
+			return err
+		}
+		*m = BoolMetric(b)
+		return nil
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*m = CategoryMetric(s)
+		return nil
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		var n float64
+		if err := json.Unmarshal(trimmed, &n); err != nil {
+			return err
+		}
+		*m = NumberMetric(n)
+		return nil
+	case '{':
+		type metricValueObj struct {
+			Kind        string          `json:"kind"`
+			Bool        *bool           `json:"bool"`
+			Number      *float64        `json:"number"`
+			Text        string          `json:"text"`
+			Value       json.RawMessage `json:"value"`
+			Unit        string          `json:"unit"`
+			Direction   string          `json:"direction"`
+			Baseline    *float64        `json:"baseline"`
+			Min         *float64        `json:"min"`
+			Max         *float64        `json:"max"`
+			IsGate      bool            `json:"is_gate"`
+			EvaluatorID string          `json:"evaluator_id"`
+		}
+		var obj metricValueObj
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return err
+		}
+		out := MetricValue{
+			Kind:        strings.ToLower(strings.TrimSpace(obj.Kind)),
+			Bool:        obj.Bool,
+			Number:      obj.Number,
+			Text:        obj.Text,
+			Unit:        strings.TrimSpace(obj.Unit),
+			Direction:   strings.ToLower(strings.TrimSpace(obj.Direction)),
+			Baseline:    obj.Baseline,
+			Min:         obj.Min,
+			Max:         obj.Max,
+			IsGate:      obj.IsGate,
+			EvaluatorID: strings.TrimSpace(obj.EvaluatorID),
+		}
+		if len(obj.Value) > 0 {
+			valTrim := bytes.TrimSpace(obj.Value)
+			if len(valTrim) > 0 && !bytes.Equal(valTrim, []byte("null")) {
+				switch valTrim[0] {
+				case 't', 'f':
+					var b bool
+					if err := json.Unmarshal(valTrim, &b); err != nil {
+						return err
+					}
+					if out.Bool == nil {
+						out.Bool = &b
+					}
+					if out.Kind == "" {
+						out.Kind = "bool"
+					}
+				case '"':
+					var s string
+					if err := json.Unmarshal(valTrim, &s); err != nil {
+						return err
+					}
+					if out.Text == "" {
+						out.Text = s
+					}
+					if out.Kind == "" {
+						out.Kind = "category"
+					}
+				case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+					var n float64
+					if err := json.Unmarshal(valTrim, &n); err != nil {
+						return err
+					}
+					if out.Number == nil {
+						out.Number = &n
+					}
+					if out.Kind == "" {
+						out.Kind = "number"
+					}
+				default:
+					return fmt.Errorf("unsupported MetricValue.value JSON: %s", string(valTrim))
+				}
+			}
+		}
+		if out.Kind == "" {
+			switch {
+			case out.Bool != nil:
+				out.Kind = "bool"
+			case out.Number != nil:
+				out.Kind = "number"
+			case out.Text != "":
+				out.Kind = "text"
+			}
+		}
+		*m = out
+		return nil
+	default:
+		return fmt.Errorf("unsupported MetricValue JSON: %s", string(trimmed))
+	}
+}
+
+// MilestoneResult records a sub-objective, checkpoint, or cyber-range flag achievement
+// with optional partial value and active-elapsed timestamp projection.
+type MilestoneResult struct {
+	ID           string     `json:"id"`
+	Label        string     `json:"label,omitempty"`
+	Group        string     `json:"group,omitempty"`
+	Order        int        `json:"order,omitempty"`
+	Achieved     bool       `json:"achieved"`
+	Value        *float64   `json:"value,omitempty"`
+	MaxValue     *float64   `json:"max_value,omitempty"`
+	AchievedAt   *time.Time `json:"achieved_at,omitempty"`
+	AchievedAtMS *int64     `json:"achieved_at_ms,omitempty"`
+	Detail       string     `json:"detail,omitempty"`
+}
+
 type Reward struct {
-	Passed         bool               `json:"passed"`
-	Score          float64            `json:"score"`
-	Status         string             `json:"status,omitempty"`
-	Breakdown      map[string]float64 `json:"breakdown,omitempty"`
-	VerifierOutput string             `json:"verifier_output,omitempty"`
-	GradedAt       *time.Time         `json:"graded_at,omitempty"`
-	Extra          map[string]any     `json:"extra,omitempty"`
+	Passed         bool                   `json:"passed"`
+	Score          float64                `json:"score"`
+	Status         string                 `json:"status,omitempty"`
+	PrimaryMetric  string                 `json:"primary_metric,omitempty"`
+	Metrics        map[string]MetricValue `json:"metrics,omitempty"`
+	Milestones     []MilestoneResult      `json:"milestones,omitempty"`
+	Breakdown      map[string]float64     `json:"breakdown,omitempty"`
+	VerifierOutput string                 `json:"verifier_output,omitempty"`
+	GradedAt       *time.Time             `json:"graded_at,omitempty"`
+	Extra          map[string]any         `json:"extra,omitempty"`
 }
 
 type Observation struct {
-	ID        string             `json:"id"`
-	TrialID   string             `json:"trial_id"`
-	JobID     string             `json:"job_id"`
-	Source    string             `json:"source"`
-	JudgeID   string             `json:"judge_id,omitempty"`
-	Passed    *bool              `json:"passed,omitempty"`
-	Score     *float64           `json:"score,omitempty"`
-	Metrics   map[string]float64 `json:"metrics,omitempty"`
-	Rationale string             `json:"rationale,omitempty"`
-	CreatedAt time.Time          `json:"created_at"`
+	ID          string                 `json:"id"`
+	TrialID     string                 `json:"trial_id"`
+	JobID       string                 `json:"job_id"`
+	Source      string                 `json:"source"`
+	JudgeID     string                 `json:"judge_id,omitempty"`
+	EvaluatorID string                 `json:"evaluator_id,omitempty"`
+	InputScope  string                 `json:"input_scope,omitempty"`
+	Passed      *bool                  `json:"passed,omitempty"`
+	Score       *float64               `json:"score,omitempty"`
+	Metrics     map[string]MetricValue `json:"metrics,omitempty"`
+	Milestones  []MilestoneResult      `json:"milestones,omitempty"`
+	Rationale   string                 `json:"rationale,omitempty"`
+	CreatedAt   time.Time              `json:"created_at"`
 }
 
 type Comparison struct {

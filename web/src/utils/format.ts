@@ -1,4 +1,4 @@
-import type { DisplayStatus, Message, ContentBlock } from '../types/traj';
+import type { DisplayStatus, Message, ContentBlock, MetricValue } from '../types/traj';
 
 export function formatTokens(n?: number | null): string {
   if (n == null || Number.isNaN(n)) return '0';
@@ -70,6 +70,13 @@ export function getStatusClasses(status: DisplayStatus): {
         dot: 'bg-rose-500',
         border: 'border-rose-500/30',
       };
+    case 'evaluated':
+      return {
+        bg: 'bg-teal-500/12 dark:bg-teal-500/18',
+        text: 'text-teal-700 dark:text-teal-300',
+        dot: 'bg-teal-500',
+        border: 'border-teal-500/30',
+      };
     case 'abandoned':
       return {
         bg: 'bg-amber-500/12 dark:bg-amber-500/18',
@@ -106,6 +113,59 @@ export function getStatusClasses(status: DisplayStatus): {
         border: 'border-slate-400/30',
       };
   }
+}
+
+export function formatMetricValue(
+  mv?: MetricValue | number | boolean | string | null
+): string {
+  if (mv === null || mv === undefined) return '—';
+  if (typeof mv === 'boolean') return mv ? 'true' : 'false';
+  if (typeof mv === 'number') {
+    if (Number.isNaN(mv)) return '—';
+    return formatMetricNumber(mv);
+  }
+  if (typeof mv === 'string') return mv || '—';
+
+  const kind = (mv.kind || '').toLowerCase();
+  if (kind === 'bool' || (mv.bool !== undefined && mv.number === undefined && !mv.text)) {
+    return mv.bool ? 'true' : 'false';
+  }
+  if (mv.number !== undefined && mv.number !== null && !Number.isNaN(mv.number)) {
+    const numStr = formatMetricNumber(mv.number);
+    const unit = (mv.unit || '').trim();
+    if (!unit) return numStr;
+    if (unit === '%' || unit === 'x' || unit === '×') {
+      return `${numStr}${unit}`;
+    }
+    return `${numStr} ${unit}`;
+  }
+  if (mv.text !== undefined && mv.text !== '') {
+    return mv.text;
+  }
+  return '—';
+}
+
+function formatMetricNumber(n: number): string {
+  if (Number.isInteger(n)) return String(n);
+  const abs = Math.abs(n);
+  if (abs >= 100) return n.toFixed(1).replace(/\.0$/, '');
+  if (abs >= 1) return n.toFixed(2).replace(/\.?0+$/, '');
+  return n.toFixed(3).replace(/\.?0+$/, '');
+}
+
+export function formatPrimaryMetricChip(
+  name?: string | null,
+  mv?: MetricValue | number | boolean | string | null,
+  includeName = true
+): string | null {
+  if (mv === null || mv === undefined) return null;
+  const valStr = formatMetricValue(mv);
+  if (valStr === '—') return null;
+  const trimmedName = (name || '').trim();
+  if (includeName && trimmedName) {
+    return `${trimmedName}: ${valStr}`;
+  }
+  return valStr;
 }
 
 export function blockToSearchText(b: ContentBlock): string {

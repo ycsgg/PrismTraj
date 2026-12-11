@@ -1615,6 +1615,8 @@ export function AnalyticsView({
                                     >
                                       {pair.trial_a.display_status === 'passed' ? (
                                         <CheckCircle2 className="w-2.5 h-2.5" />
+                                      ) : pair.trial_a.display_status === 'evaluated' ? (
+                                        <span className={`w-1.5 h-1.5 rounded-full ${stA.dot}`} />
                                       ) : (
                                         <XCircle className="w-2.5 h-2.5" />
                                       )}
@@ -1643,6 +1645,8 @@ export function AnalyticsView({
                                     >
                                       {pair.trial_b.display_status === 'passed' ? (
                                         <CheckCircle2 className="w-2.5 h-2.5" />
+                                      ) : pair.trial_b.display_status === 'evaluated' ? (
+                                        <span className={`w-1.5 h-1.5 rounded-full ${stB.dot}`} />
                                       ) : (
                                         <XCircle className="w-2.5 h-2.5" />
                                       )}

@@ -51,7 +51,7 @@ func (r *Registry) registerCoreTools() {
 			"type": "object",
 			"properties": map[string]any{
 				"dataset_id":    map[string]any{"type": "string", "description": "Optional dataset ID (defaults to all mounted datasets, globally sorted)"},
-				"status":        map[string]any{"type": "string", "description": "all | passed | failed | issues | abandoned | running"},
+				"status":        map[string]any{"type": "string", "description": "all | passed | failed | evaluated | pending_evaluation | issues | abandoned | running"},
 				"search":        map[string]any{"type": "string", "description": "Filter by task_id, trial_id, name, or axis value"},
 				"has_subagents": map[string]any{"type": "boolean", "description": "If true, only return trials with >1 conversations"},
 				"sort_by":       map[string]any{"type": "string", "description": "score | turns | cost | duration | issues | subagents | name"},
@@ -76,7 +76,7 @@ func (r *Registry) registerCoreTools() {
 				"dataset_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"trial_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"axes":           map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
-				"status":         map[string]any{"type": "string"},
+				"status":         map[string]any{"type": "string", "description": "Optional display_status filter (passed | failed | evaluated | pending_evaluation | abandoned | running)"},
 				"roles":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"block_types":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "text | thinking | tool_use | tool_result | tool_span | net | diagnostic | verifier"},
 				"tool_names":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
@@ -342,9 +342,11 @@ func (r *Registry) handleListTrials(rawArgs json.RawMessage) *CallResult {
 		Name          string            `json:"name"`
 		Format        ir.FormatKind     `json:"format"`
 		Axes          map[string]string `json:"axes,omitempty"`
-		DisplayStatus ir.DisplayStatus  `json:"display_status"`
-		Score         *float64          `json:"score,omitempty"`
-		Passed        *bool             `json:"passed,omitempty"`
+		DisplayStatus      ir.DisplayStatus  `json:"display_status"`
+		Score              *float64          `json:"score,omitempty"`
+		Passed             *bool             `json:"passed,omitempty"`
+		PrimaryMetric      string            `json:"primary_metric,omitempty"`
+		PrimaryMetricValue *ir.MetricValue   `json:"primary_metric_value,omitempty"`
 		Turns         int               `json:"turns"`
 		ToolCalls     int               `json:"tool_calls"`
 		ConvCount     int               `json:"conv_count"`
@@ -367,9 +369,11 @@ func (r *Registry) handleListTrials(rawArgs json.RawMessage) *CallResult {
 			Name:          t.Name,
 			Format:        t.Format,
 			Axes:          t.Axes,
-			DisplayStatus: t.DisplayStatus,
-			Score:         t.Score,
-			Passed:        t.Passed,
+			DisplayStatus:      t.DisplayStatus,
+			Score:              t.Score,
+			Passed:             t.Passed,
+			PrimaryMetric:      t.PrimaryMetric,
+			PrimaryMetricValue: t.PrimaryMetricValue,
 			Turns:         t.Metrics.Turns,
 			ToolCalls:     t.Metrics.ToolCalls,
 			ConvCount:     item.convCount,
@@ -520,7 +524,7 @@ func (r *Registry) handleAnalyzePareto(rawArgs json.RawMessage) *CallResult {
 				continue
 			}
 			s := rec.IR.Summary
-			if s.Passed == nil && s.Score == nil {
+			if s.Passed == nil && s.Score == nil && s.DisplayStatus != ir.StatusEvaluated {
 				excludedUnscored++
 				continue
 			}

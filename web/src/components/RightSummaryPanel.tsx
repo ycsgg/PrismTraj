@@ -19,10 +19,19 @@ import {
   Split,
   MessageSquare,
   EyeOff,
+  BarChart3,
+  Clock,
+  Circle,
+  Flag,
 } from 'lucide-react';
 import type { ChangesReport, TrialCuration, TrialIR, ViewCurationMode } from '../types/traj';
 import { useI18n } from '../i18n';
-import { formatDuration, getStatusClasses } from '../utils/format';
+import {
+  formatDuration,
+  formatMetricValue,
+  formatPrimaryMetricChip,
+  getStatusClasses,
+} from '../utils/format';
 import {
   buildUnifiedSessions,
   getRoleTagClasses,
@@ -61,6 +70,34 @@ export const RightSummaryPanel = React.memo(function RightSummaryPanel({
   const [showAuxConvs, setShowAuxConvs] = useState(false);
   const statusStyle = getStatusClasses(ir.outcome.display_status);
   const reward = ir.outcome.reward;
+  const observations = ir.outcome.observations ?? [];
+  const rewardMetricEntries = reward?.metrics ? Object.entries(reward.metrics) : [];
+  const rewardMilestones = reward?.milestones ?? [];
+  const primaryMetricVal =
+    reward?.primary_metric && reward.metrics
+      ? reward.metrics[reward.primary_metric]
+      : ir.summary.primary_metric_value;
+  const primaryMetricChip = formatPrimaryMetricChip(
+    reward?.primary_metric ?? ir.summary.primary_metric,
+    primaryMetricVal,
+    false
+  );
+  const statusLabel =
+    ir.outcome.display_status === 'passed'
+      ? t('statusPassed')
+      : ir.outcome.display_status === 'failed'
+        ? t('statusFailed')
+        : ir.outcome.display_status === 'evaluated'
+          ? t('statusEvaluated')
+          : ir.outcome.display_status === 'pending_evaluation'
+            ? t('statusPending')
+            : ir.outcome.display_status === 'abandoned'
+              ? t('statusAbandoned')
+              : ir.outcome.display_status === 'running'
+                ? t('statusRunning')
+                : ir.outcome.display_status === 'cancelled'
+                  ? t('statusCancelled')
+                  : t('statusUnknown');
 
   const isCurated = Boolean(curation && viewCurationMode === 'curated');
 
@@ -183,67 +220,293 @@ export const RightSummaryPanel = React.memo(function RightSummaryPanel({
           <span
             className={`px-1.5 py-0.2 rounded border text-[10px] font-bold uppercase ${statusStyle.bg} ${statusStyle.text} ${statusStyle.border}`}
           >
-            {ir.outcome.display_status}
+            {statusLabel}
           </span>
         }
         defaultOpen
       >
-        {reward ? (
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-1.5">
-                {reward.passed ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-500" />
-                ) : (
-                  <XCircle className="w-4 h-4 text-rose-500" />
-                )}
-                <span className="font-semibold text-[12.5px] text-[var(--pt-text)]">
-                  {reward.passed ? t('statusPassed') : t('statusFailed')}
-                </span>
-                {reward.status && (
-                  <span className="font-mono text-[10.5px] text-[var(--pt-text-muted)]">
-                    ({reward.status})
-                  </span>
-                )}
-              </div>
-              <span className="font-mono text-[14px] font-bold text-[var(--pt-text)] tabular-nums">
-                {(reward.score * 100).toFixed(0)}
-                <span className="text-[11px] font-normal text-[var(--pt-text-muted)]">/100</span>
-              </span>
-            </div>
+        {reward || observations.length > 0 ? (
+          <div className="space-y-2.5">
+            {reward && (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    {ir.outcome.display_status === 'evaluated' ? (
+                      <BarChart3 className="w-4 h-4 text-teal-500 shrink-0" />
+                    ) : ir.outcome.display_status === 'pending_evaluation' ? (
+                      <Clock className="w-4 h-4 text-indigo-500 shrink-0" />
+                    ) : reward.passed ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                    ) : (
+                      <XCircle className="w-4 h-4 text-rose-500 shrink-0" />
+                    )}
+                    <span className="font-semibold text-[12.5px] text-[var(--pt-text)] truncate">
+                      {ir.outcome.display_status === 'evaluated'
+                        ? t('statusEvaluated')
+                        : ir.outcome.display_status === 'pending_evaluation'
+                          ? t('statusPending')
+                          : reward.passed
+                            ? t('statusPassed')
+                            : t('statusFailed')}
+                    </span>
+                    {reward.status &&
+                      reward.status.toLowerCase() !== ir.outcome.display_status && (
+                        <span className="font-mono text-[10.5px] text-[var(--pt-text-muted)] truncate">
+                          ({reward.status})
+                        </span>
+                      )}
+                  </div>
+                  {primaryMetricChip ? (
+                    <span
+                      title={
+                        reward.primary_metric
+                          ? `${reward.primary_metric}: ${primaryMetricChip}`
+                          : primaryMetricChip
+                      }
+                      className={`font-mono text-[12px] font-bold tabular-nums px-2 py-0.5 rounded border shrink-0 ${statusStyle.bg} ${statusStyle.text} ${statusStyle.border}`}
+                    >
+                      {primaryMetricChip}
+                    </span>
+                  ) : ir.outcome.display_status === 'evaluated' ? (
+                    <span className="font-mono text-[13px] font-bold text-teal-700 dark:text-teal-300 tabular-nums shrink-0">
+                      {Number.isFinite(reward.score) ? reward.score.toFixed(2) : '—'}
+                    </span>
+                  ) : ir.outcome.display_status === 'pending_evaluation' ? null : (
+                    <span className="font-mono text-[14px] font-bold text-[var(--pt-text)] tabular-nums shrink-0">
+                      {(reward.score * 100).toFixed(0)}
+                      <span className="text-[11px] font-normal text-[var(--pt-text-muted)]">/100</span>
+                    </span>
+                  )}
+                </div>
 
-            {reward.breakdown && Object.keys(reward.breakdown).length > 0 && (
-              <div className="space-y-1.5 pt-1">
-                {Object.entries(reward.breakdown).map(([k, val]) => (
-                  <div key={k} className="space-y-0.5">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-mono text-[var(--pt-text-secondary)] truncate">{k}</span>
-                      <span className="font-mono tabular-nums text-[var(--pt-text-muted)]">
-                        {(val * 100).toFixed(0)}%
-                      </span>
+                {/* Typed Evaluation Metrics */}
+                {rewardMetricEntries.length > 0 && (
+                  <div className="space-y-1 pt-1 border-t border-[var(--pt-border)]/70">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--pt-text-muted)]">
+                      {t('evalMetrics')}
                     </div>
-                    <div className="h-1.5 w-full rounded-full bg-[var(--pt-surface-3)] overflow-hidden">
-                      <div
-                        className={`h-full rounded-full ${
-                          val >= 0.8 ? 'bg-emerald-500' : val >= 0.4 ? 'bg-amber-500' : 'bg-rose-500'
-                        }`}
-                        style={{ width: `${Math.min(100, Math.max(0, val * 100))}%` }}
-                      />
+                    <div className="space-y-1">
+                      {rewardMetricEntries.map(([k, mv]) => {
+                        const isPrimary = reward.primary_metric === k;
+                        const valText = formatMetricValue(mv);
+                        const isBoolPass =
+                          mv?.kind === 'bool' ||
+                          (mv?.bool !== undefined && mv?.number === undefined && !mv?.text);
+                        return (
+                          <div
+                            key={k}
+                            className={`flex items-center justify-between gap-2 px-2 py-1 rounded text-[11px] ${
+                              isPrimary
+                                ? 'bg-teal-500/10 border border-teal-500/25'
+                                : 'bg-[var(--pt-surface-2)] border border-[var(--pt-border)]/60'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1 min-w-0">
+                              <span className="font-mono text-[var(--pt-text-secondary)] truncate" title={k}>
+                                {k}
+                              </span>
+                              {isPrimary && (
+                                <span className="px-1 py-0 rounded bg-teal-500/20 text-teal-700 dark:text-teal-300 text-[9px] font-bold uppercase shrink-0">
+                                  {t('primaryMetricLabel')}
+                                </span>
+                              )}
+                              {mv?.is_gate && (
+                                <span className="px-1 py-0 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[9px] font-semibold uppercase shrink-0">
+                                  gate
+                                </span>
+                              )}
+                            </div>
+                            <span
+                              className={`font-mono font-semibold tabular-nums shrink-0 ${
+                                isBoolPass
+                                  ? mv?.bool
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : 'text-rose-600 dark:text-rose-400'
+                                  : isPrimary
+                                    ? 'text-teal-700 dark:text-teal-300'
+                                    : 'text-[var(--pt-text)]'
+                              }`}
+                            >
+                              {valText}
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
-                ))}
-              </div>
+                )}
+
+                {/* Milestones */}
+                {rewardMilestones.length > 0 && (() => {
+                  const achievedCount = rewardMilestones.filter((m) => m.achieved).length;
+                  const pct = Math.round((achievedCount / rewardMilestones.length) * 100);
+                  return (
+                    <div className="space-y-1.5 pt-1 border-t border-[var(--pt-border)]/70">
+                      <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--pt-text-muted)]">
+                        <span className="inline-flex items-center gap-1">
+                          <Flag className="w-3 h-3 text-teal-500" />
+                          {t('evalMilestones')}
+                        </span>
+                        <span className="font-mono tabular-nums text-[var(--pt-text-secondary)]">
+                          {achievedCount}/{rewardMilestones.length}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-[var(--pt-surface-3)] overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-teal-500 transition-all"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        {rewardMilestones.map((ms) => (
+                          <div
+                            key={ms.id}
+                            className="flex items-start justify-between gap-2 px-1.5 py-1 rounded bg-[var(--pt-surface-2)]/80 border border-[var(--pt-border)]/50 text-[10.5px]"
+                          >
+                            <div className="flex items-start gap-1.5 min-w-0">
+                              {ms.achieved ? (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0 mt-0.5" />
+                              ) : (
+                                <Circle className="w-3.5 h-3.5 text-[var(--pt-text-muted)] shrink-0 mt-0.5" />
+                              )}
+                              <div className="min-w-0">
+                                <div className="font-medium text-[var(--pt-text)] truncate" title={ms.label || ms.id}>
+                                  {ms.label || ms.id}
+                                </div>
+                                {ms.detail && (
+                                  <div className="text-[10px] text-[var(--pt-text-muted)] truncate" title={ms.detail}>
+                                    {ms.detail}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex flex-col items-end font-mono text-[10px] text-[var(--pt-text-muted)] tabular-nums shrink-0">
+                              {ms.value !== undefined && ms.value !== null && (
+                                <span className="text-[var(--pt-text-secondary)] font-semibold">
+                                  {ms.value}
+                                  {ms.max_value !== undefined && ms.max_value !== null
+                                    ? `/${ms.max_value}`
+                                    : ''}
+                                </span>
+                              )}
+                              {ms.achieved_at_ms !== undefined && ms.achieved_at_ms !== null && (
+                                <span>@{formatDuration(ms.achieved_at_ms)}</span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {reward.breakdown && Object.keys(reward.breakdown).length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    {Object.entries(reward.breakdown).map(([k, val]) => (
+                      <div key={k} className="space-y-0.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-mono text-[var(--pt-text-secondary)] truncate">{k}</span>
+                          <span className="font-mono tabular-nums text-[var(--pt-text-muted)]">
+                            {(val * 100).toFixed(0)}%
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-[var(--pt-surface-3)] overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${
+                              val >= 0.8 ? 'bg-emerald-500' : val >= 0.4 ? 'bg-amber-500' : 'bg-rose-500'
+                            }`}
+                            style={{ width: `${Math.min(100, Math.max(0, val * 100))}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {reward.verifier_output && (
+                  <details className="pt-1">
+                    <summary className="text-[11px] font-medium text-blue-600 dark:text-blue-400 cursor-pointer select-none">
+                      {t('verifierOutput')}
+                    </summary>
+                    <pre className="mt-1.5 p-2 rounded bg-[var(--pt-code-bg)] text-[var(--pt-code-text)] font-mono text-[10.5px] whitespace-pre-wrap overflow-x-auto max-h-40">
+                      {reward.verifier_output}
+                    </pre>
+                  </details>
+                )}
+              </>
             )}
 
-            {reward.verifier_output && (
-              <details className="pt-1">
-                <summary className="text-[11px] font-medium text-blue-600 dark:text-blue-400 cursor-pointer select-none">
-                  {t('verifierOutput')}
-                </summary>
-                <pre className="mt-1.5 p-2 rounded bg-[var(--pt-code-bg)] text-[var(--pt-code-text)] font-mono text-[10.5px] whitespace-pre-wrap overflow-x-auto max-h-40">
-                  {reward.verifier_output}
-                </pre>
-              </details>
+            {/* Observations */}
+            {observations.length > 0 && (
+              <div className="space-y-1.5 pt-1 border-t border-[var(--pt-border)]/70">
+                <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--pt-text-muted)]">
+                  <span>{t('evalObservations')}</span>
+                  <span className="font-mono tabular-nums">{observations.length}</span>
+                </div>
+                <div className="space-y-1.5">
+                  {observations.map((ob, idx) => {
+                    const obsMetrics = ob?.metrics ? Object.entries(ob.metrics) : [];
+                    const actor = ob?.evaluator_id || ob?.judge_id || ob?.source || 'evaluator';
+                    return (
+                      <div
+                        key={ob?.id || `obs-${idx}`}
+                        className="p-2 rounded bg-[var(--pt-surface-2)] border border-[var(--pt-border)]/70 space-y-1 text-[10.5px]"
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-1 min-w-0">
+                            <span className="font-mono font-semibold text-[var(--pt-text)] truncate" title={actor}>
+                              {actor}
+                            </span>
+                            {ob?.source && (
+                              <span className="px-1 py-0 rounded bg-[var(--pt-surface-3)] text-[9.5px] font-mono text-[var(--pt-text-muted)] shrink-0">
+                                {ob.source}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0 font-mono tabular-nums">
+                            {ob?.passed !== undefined && ob?.passed !== null && (
+                              <span
+                                className={`px-1 py-0 rounded text-[9.5px] font-bold ${
+                                  ob.passed
+                                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                    : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                }`}
+                              >
+                                {ob.passed ? 'PASS' : 'FAIL'}
+                              </span>
+                            )}
+                            {ob?.score !== undefined && ob?.score !== null && (
+                              <span className="text-[10.5px] font-semibold text-[var(--pt-text-secondary)]">
+                                {ob.score.toFixed(2)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {obsMetrics.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {obsMetrics.map(([mk, mv]) => (
+                              <span
+                                key={mk}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-teal-500/10 border border-teal-500/20 font-mono text-[10px] text-teal-700 dark:text-teal-300"
+                              >
+                                <span className="opacity-75">{mk}:</span>
+                                <span className="font-semibold">{formatMetricValue(mv)}</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        {ob?.rationale && (
+                          <div className="text-[10.5px] text-[var(--pt-text-secondary)] whitespace-pre-wrap leading-relaxed line-clamp-4">
+                            {ob.rationale}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
             )}
           </div>
         ) : (

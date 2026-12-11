@@ -38,6 +38,7 @@ type ParetoPoint struct {
 	Count       int                `json:"count"`
 	Passed      int                `json:"passed"`
 	Failed      int                `json:"failed"`
+	Evaluated   int                `json:"evaluated,omitempty"`
 	X           float64            `json:"x"`
 	Y           float64            `json:"y"`
 	IsFrontier  bool               `json:"is_frontier"`
@@ -240,7 +241,7 @@ func ComputePareto(records []*ir.TrialRecord, req ParetoRequest) *ParetoResponse
 
 func buildParetoPoint(id, label string, axes map[string]string, recs []*ir.TrialRecord, xMetric, yMetric string) ParetoPoint {
 	n := len(recs)
-	var passed, failed int
+	var passed, failed, evaluated int
 	var passVals, scoreVals []float64
 	var costSum, wallSum, turnsSum, tokensSum, ttftSum, tpsSum float64
 	var ttftCount, tpsCount int
@@ -270,6 +271,8 @@ func buildParetoPoint(id, label string, axes map[string]string, recs []*ir.Trial
 			failed++
 			isGraded = true
 			isPass = false
+		case ir.StatusEvaluated:
+			evaluated++
 		}
 		if isGraded {
 			if isPass {
@@ -390,6 +393,7 @@ func buildParetoPoint(id, label string, axes map[string]string, recs []*ir.Trial
 		Count:       n,
 		Passed:      passed,
 		Failed:      failed,
+		Evaluated:   evaluated,
 		PassRate:    passCI,
 		AvgScore:    scoreCI,
 		AvgCost:     avgCost,

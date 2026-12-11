@@ -336,3 +336,64 @@ func TestComputeFunnelShellASTAndToolDockLayers(t *testing.T) {
 		t.Fatalf("expected multi-trial ToolDockFunnel active with 3 executions, got %+v", respMulti.ToolDockFunnel)
 	}
 }
+
+func TestEvaluatedStatusNotTreatedAsFailed(t *testing.T) {
+	sc1, sc2 := 1.5, 2.4
+	makeEval := func(id, task, harness string, sc float64) *ir.TrialRecord {
+		s := sc
+		return &ir.TrialRecord{
+			IR: &ir.TrialIR{
+				Summary: ir.TrialSummary{
+					ID:            id,
+					DatasetID:     "ds_eval",
+					JobID:         "job_eval",
+					TaskID:        task,
+					Name:          id,
+					Axes:          map[string]string{"harness": harness, "benchmark": task},
+					DisplayStatus: ir.StatusEvaluated,
+					Score:         &s,
+					Passed:        nil,
+					Metrics:       ir.TrialMetrics{Turns: 3, CostNative: 0.02, Currency: "USD", WallMS: 1000},
+				},
+			},
+		}
+	}
+
+	recs := []*ir.TrialRecord{
+		makeEval("e1", "task_k", "hA", sc1),
+		makeEval("e2", "task_k", "hB", sc2),
+	}
+
+	pareto := ComputePareto(recs, ParetoRequest{
+		GroupBy: []string{"harness"},
+		XMetric: "cost",
+		YMetric: "avg_score",
+	})
+	if len(pareto.Points) != 2 {
+		t.Fatalf("expected 2 pareto points, got %d", len(pareto.Points))
+	}
+	for _, pt := range pareto.Points {
+		if pt.Failed != 0 || pt.Passed != 0 || pt.Evaluated != 1 {
+			t.Fatalf("expected Failed=0 Passed=0 Evaluated=1 for evaluated point, got %+v", pt)
+		}
+	}
+
+	ab := ComputeABCompare(recs, ABCompareRequest{
+		GroupA: GroupFilter{Axes: map[string]string{"harness": "hA"}},
+		GroupB: GroupFilter{Axes: map[string]string{"harness": "hB"}},
+	})
+	if ab.MatchedPairs != 1 {
+		t.Fatalf("expected 1 matched pair, got %d", ab.MatchedPairs)
+	}
+	if ab.FlipCounts.BothFail != 0 || ab.FlipCounts.Evaluated != 1 {
+		t.Fatalf("expected BothFail=0 Evaluated=1, got %+v", ab.FlipCounts)
+	}
+	if ab.Pairs[0].Quadrant != "evaluated" {
+		t.Fatalf("expected pair quadrant=evaluated, got %q", ab.Pairs[0].Quadrant)
+	}
+	for _, row := range ab.Metrics {
+		if row.Key == "pass_rate" {
+			t.Fatalf("expected pass_rate row omitted for pure evaluated benchmark, got %+v", row)
+		}
+	}
+}

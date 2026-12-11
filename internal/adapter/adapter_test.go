@@ -799,3 +799,142 @@ func TestRewardJSONMtimePriorityAndReloadPrismBenchTrials(t *testing.T) {
 		t.Fatalf("expected tr_002 to flip to failed, got %+v", recs2[0].IR.Summary)
 	}
 }
+
+func TestPrismBenchUniversalEvalStatusAndObservations(t *testing.T) {
+	jobDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(jobDir, "trials", "tr_eval_1", "logs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(jobDir, "trials", "tr_eval_stale", "logs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = os.WriteFile(filepath.Join(jobDir, "job.json"), []byte(`{"id":"job_ueval","name":"Universal Eval Job","status":"completed"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(jobDir, "manifest.lock.json"), []byte(`{"lock_digest":"dig_ue","trials":[{"trial_id":"tr_eval_1","group_key":"g1","axes":{"model":"m1","benchmark":"kernel_opt"}},{"trial_id":"tr_eval_stale","group_key":"g1","axes":{"model":"m1","benchmark":"kernel_opt"}}]}`), 0o644)
+
+	trialsJSONLPath := filepath.Join(jobDir, "trials.jsonl")
+	trialsJSONL := `{"id":"tr_eval_1","job_id":"job_ueval","status":"completed","axes":{"model":"m1","benchmark":"kernel_opt"}}` + "\n" +
+		`{"id":"tr_eval_stale","job_id":"job_ueval","status":"running","axes":{"model":"m1","benchmark":"kernel_opt"}}` + "\n"
+	if err := os.WriteFile(trialsJSONLPath, []byte(trialsJSONL), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	_ = os.Chtimes(trialsJSONLPath, baseTime, baseTime)
+
+	traceLine := func(tid string) string {
+		return `{"seq":1,"ts":"2026-12-11T10:00:00Z","trial_id":"` + tid + `","stream":"llm","turn":1,"model":"m1","duration_ms":100,"request":{"messages":[{"role":"user","parts":[{"type":"text","text":"optimize kernel"}]}]},"response":{"text":"done"}}` + "\n"
+	}
+	_ = os.WriteFile(filepath.Join(jobDir, "trials", "tr_eval_1", "logs", "llm_trace.jsonl"), []byte(traceLine("tr_eval_1")), 0o644)
+	_ = os.WriteFile(filepath.Join(jobDir, "trials", "tr_eval_stale", "logs", "llm_trace.jsonl"), []byte(traceLine("tr_eval_stale")), 0o644)
+
+	// 1. reward.json with status="evaluated", metrics (structured + bare primitives), and milestones
+	rewardJSON := `{
+		"passed": false,
+		"score": 2.41,
+		"status": "evaluated",
+		"primary_metric": "speedup",
+		"metrics": {
+			"speedup": {"kind": "number", "number": 2.41, "unit": "x", "direction": "higher", "baseline": 1.0},
+			"correctness": true,
+			"tier": "gold"
+		},
+		"milestones": [
+			{"id": "ms_compile", "label": "Compiles", "order": 1, "achieved": true, "achieved_at_ms": 1200},
+			{"id": "ms_2x", "label": "2x Speedup", "order": 2, "achieved": true, "value": 2.41, "max_value": 4.0, "achieved_at_ms": 4800, "detail": "AVX2 kernel"}
+		]
+	}`
+	r1Path := filepath.Join(jobDir, "trials", "tr_eval_1", "reward.json")
+	if err := os.WriteFile(r1Path, []byte(rewardJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Stale running trial with newer evaluated reward.json should also resolve to StatusEvaluated!
+	rStalePath := filepath.Join(jobDir, "trials", "tr_eval_stale", "reward.json")
+	if err := os.WriteFile(rStalePath, []byte(`{"passed":false,"score":1.85,"status":"evaluated","primary_metric":"speedup","metrics":{"speedup":{"value":1.85,"unit":"x"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	newerTime := baseTime.Add(5 * time.Second)
+	_ = os.Chtimes(rStalePath, newerTime, newerTime)
+
+	// 2. observations.jsonl mixing legacy float map AND new MetricValue objects + evaluator_id + milestones
+	obsJSONL := strings.Join([]string{
+		`{"id":"obs_legacy","trial_id":"tr_eval_1","job_id":"job_ueval","source":"llm","judge_id":"gpt-4o","score":0.9,"metrics":{"quality":0.92,"clarity":0.88},"rationale":"Legacy float metrics","created_at":"2026-12-11T10:01:00Z"}`,
+		`{"id":"obs_new","trial_id":"tr_eval_1","job_id":"job_ueval","source":"script","evaluator_id":"bench_perf","input_scope":"deliverables","metrics":{"speedup":{"kind":"number","number":2.41,"unit":"x"},"correct":true,"grade":"A"},"milestones":[{"id":"ms_2x","label":"2x Speedup","achieved":true,"value":2.41,"achieved_at_ms":4800}],"rationale":"Structured MetricValue observation","created_at":"2026-12-11T10:02:00Z"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(jobDir, "observations.jsonl"), []byte(obsJSONL), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	bundle, err := LoadPath(jobDir, "", "")
+	if err != nil {
+		t.Fatalf("LoadPath: %v", err)
+	}
+	if bundle.Summary.EvaluatedCount != 2 || bundle.Summary.FailedCount != 0 || bundle.Summary.PassedCount != 0 {
+		t.Fatalf("expected EvaluatedCount=2 FailedCount=0 PassedCount=0, got %+v", bundle.Summary)
+	}
+	if len(bundle.Jobs) != 1 || bundle.Jobs[0].EvaluatedCount != 2 || bundle.Jobs[0].FailedCount != 0 {
+		t.Fatalf("expected JobSummary EvaluatedCount=2 FailedCount=0, got %+v", bundle.Jobs)
+	}
+
+	byID := map[string]*ir.TrialRecord{}
+	for _, r := range bundle.Trials {
+		byID[r.IR.Summary.ID] = r
+	}
+
+	// Verify normal completed evaluated trial
+	tr1 := byID["tr_eval_1"].IR
+	if tr1.Summary.DisplayStatus != ir.StatusEvaluated {
+		t.Fatalf("expected tr_eval_1 status=evaluated, got %q", tr1.Summary.DisplayStatus)
+	}
+	if tr1.Summary.Passed != nil {
+		t.Fatalf("expected tr_eval_1 Summary.Passed == nil for evaluated trial, got %v", *tr1.Summary.Passed)
+	}
+	if tr1.Summary.PrimaryMetric != "speedup" || tr1.Summary.PrimaryMetricValue == nil || tr1.Summary.PrimaryMetricValue.Number == nil || *tr1.Summary.PrimaryMetricValue.Number != 2.41 || tr1.Summary.PrimaryMetricValue.Unit != "x" {
+		t.Fatalf("unexpected PrimaryMetric on tr_eval_1: %q %+v", tr1.Summary.PrimaryMetric, tr1.Summary.PrimaryMetricValue)
+	}
+	if tr1.Outcome.Reward == nil || len(tr1.Outcome.Reward.Metrics) != 3 || len(tr1.Outcome.Reward.Milestones) != 2 {
+		t.Fatalf("unexpected Reward metrics/milestones: %+v", tr1.Outcome.Reward)
+	}
+	if tr1.Outcome.Reward.Metrics["correctness"].Bool == nil || !*tr1.Outcome.Reward.Metrics["correctness"].Bool {
+		t.Fatalf("expected bare bool metric correctness=true, got %+v", tr1.Outcome.Reward.Metrics["correctness"])
+	}
+	if tr1.Outcome.Reward.Metrics["tier"].Text != "gold" {
+		t.Fatalf("expected bare string metric tier=gold, got %+v", tr1.Outcome.Reward.Metrics["tier"])
+	}
+
+	// Verify stale running trial overridden by newer evaluated reward.json
+	trStale := byID["tr_eval_stale"].IR
+	if trStale.Summary.DisplayStatus != ir.StatusEvaluated || trStale.Summary.Passed != nil {
+		t.Fatalf("expected tr_eval_stale to flip to evaluated with Passed=nil, got status=%q passed=%v", trStale.Summary.DisplayStatus, trStale.Summary.Passed)
+	}
+	if trStale.Summary.PrimaryMetricValue == nil || trStale.Summary.PrimaryMetricValue.Number == nil || *trStale.Summary.PrimaryMetricValue.Number != 1.85 {
+		t.Fatalf("expected shorthand {value:1.85, unit:x} MetricValue to unmarshal, got %+v", trStale.Summary.PrimaryMetricValue)
+	}
+
+	// Verify BOTH legacy and new observations unmarshaled without dropping any record
+	if len(tr1.Outcome.Observations) != 2 {
+		t.Fatalf("expected 2 observations (legacy + new), got %d: %+v", len(tr1.Outcome.Observations), tr1.Outcome.Observations)
+	}
+	obsLegacy := tr1.Outcome.Observations[0]
+	if obsLegacy.ID != "obs_legacy" || obsLegacy.Metrics["quality"].Number == nil || *obsLegacy.Metrics["quality"].Number != 0.92 {
+		t.Fatalf("unexpected legacy observation: %+v", obsLegacy)
+	}
+	obsNew := tr1.Outcome.Observations[1]
+	if obsNew.ID != "obs_new" || obsNew.EvaluatorID != "bench_perf" || obsNew.InputScope != "deliverables" {
+		t.Fatalf("unexpected new observation metadata: %+v", obsNew)
+	}
+	if obsNew.Metrics["speedup"].Number == nil || *obsNew.Metrics["speedup"].Number != 2.41 || obsNew.Metrics["speedup"].Unit != "x" {
+		t.Fatalf("unexpected new observation metrics: %+v", obsNew.Metrics)
+	}
+	if len(obsNew.Milestones) != 1 || obsNew.Milestones[0].ID != "ms_2x" || !obsNew.Milestones[0].Achieved {
+		t.Fatalf("unexpected new observation milestones: %+v", obsNew.Milestones)
+	}
+
+	// Verify ReloadPrismBenchTrials also reports EvaluatedCount=1, FailedCount=0 for single evaluated trial
+	jobSum, reloaded, err := ReloadPrismBenchTrials(jobDir, "ds_ue", []string{"tr_eval_1"})
+	if err != nil {
+		t.Fatalf("ReloadPrismBenchTrials: %v", err)
+	}
+	if len(reloaded) != 1 || jobSum.EvaluatedCount != 1 || jobSum.FailedCount != 0 || jobSum.PassedCount != 0 {
+		t.Fatalf("unexpected ReloadPrismBenchTrials summary: %+v", jobSum)
+	}
+}

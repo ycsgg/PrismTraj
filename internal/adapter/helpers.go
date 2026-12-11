@@ -983,7 +983,7 @@ func sortTree(n *ir.FileTreeNode) {
 }
 
 func finalizeDatasetSummary(bundle *ir.DatasetBundle) {
-	var passed, failed int
+	var passed, failed, evaluated int
 	var totalCost float64
 	currency := ""
 
@@ -994,6 +994,8 @@ func finalizeDatasetSummary(bundle *ir.DatasetBundle) {
 			passed++
 		case ir.StatusFailed, ir.StatusAbandoned:
 			failed++
+		case ir.StatusEvaluated:
+			evaluated++
 		}
 		totalCost += sum.Metrics.CostNative
 		if sum.Metrics.Currency != "" {
@@ -1009,6 +1011,7 @@ func finalizeDatasetSummary(bundle *ir.DatasetBundle) {
 	bundle.Summary.TrialCount = len(bundle.Trials)
 	bundle.Summary.PassedCount = passed
 	bundle.Summary.FailedCount = failed
+	bundle.Summary.EvaluatedCount = evaluated
 	bundle.Summary.TotalCostNative = math.Round(totalCost*1000000) / 1000000
 	bundle.Summary.Currency = currency
 	if bundle.Summary.Currency == "" {

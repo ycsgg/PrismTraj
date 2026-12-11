@@ -652,13 +652,15 @@ func ReloadPrismBenchTrials(dir, datasetID string, targetTrialIDs []string) (ir.
 
 	records := buildPrismBenchTrialsConcurrent(src, datasetID, meta, specs)
 
-	var passedCount, failedCount int
+	var passedCount, failedCount, evaluatedCount int
 	for _, rec := range records {
 		switch rec.IR.Summary.DisplayStatus {
 		case ir.StatusPassed:
 			passedCount++
 		case ir.StatusFailed, ir.StatusAbandoned:
 			failedCount++
+		case ir.StatusEvaluated:
+			evaluatedCount++
 		}
 	}
 
@@ -673,6 +675,7 @@ func ReloadPrismBenchTrials(dir, datasetID string, targetTrialIDs []string) (ir.
 		TrialCount:     len(records),
 		PassedCount:    passedCount,
 		FailedCount:    failedCount,
+		EvaluatedCount: evaluatedCount,
 		AxesOrder:      meta.manifest.AxesOrder,
 	}
 	return jobSummary, records, nil
@@ -724,13 +727,15 @@ func parsePrismBenchSource(src pbSource, datasetID, fallbackJobID string) (ir.Jo
 
 	records := buildPrismBenchTrialsConcurrent(src, datasetID, meta, specs)
 
-	var passedCount, failedCount int
+	var passedCount, failedCount, evaluatedCount int
 	for _, rec := range records {
 		switch rec.IR.Summary.DisplayStatus {
 		case ir.StatusPassed:
 			passedCount++
 		case ir.StatusFailed, ir.StatusAbandoned:
 			failedCount++
+		case ir.StatusEvaluated:
+			evaluatedCount++
 		}
 	}
 
@@ -745,6 +750,7 @@ func parsePrismBenchSource(src pbSource, datasetID, fallbackJobID string) (ir.Jo
 		TrialCount:     len(records),
 		PassedCount:    passedCount,
 		FailedCount:    failedCount,
+		EvaluatedCount: evaluatedCount,
 		AxesOrder:      meta.manifest.AxesOrder,
 	}
 	return jobSummary, records, nil
@@ -1809,11 +1815,26 @@ func assemblePrismBenchTrialIR(
 	displayStatus := resolvePrismBenchDisplayStatus(td, reward, rewardOverridesStaleStatus)
 	var scorePtr *float64
 	var passedPtr *bool
+	var primaryMetric string
+	var primaryMetricVal *ir.MetricValue
 	if reward != nil {
 		s := reward.Score
-		p := reward.Passed
 		scorePtr = &s
-		passedPtr = &p
+		rewardStatus := strings.ToLower(strings.TrimSpace(reward.Status))
+		if displayStatus != ir.StatusEvaluated &&
+			displayStatus != ir.StatusPendingEvaluation &&
+			rewardStatus != "evaluated" &&
+			rewardStatus != "pending_evaluation" {
+			p := reward.Passed
+			passedPtr = &p
+		}
+		if reward.PrimaryMetric != "" {
+			primaryMetric = reward.PrimaryMetric
+			if mv, ok := reward.Metrics[reward.PrimaryMetric]; ok {
+				mvCopy := mv
+				primaryMetricVal = &mvCopy
+			}
+		}
 	}
 
 	axes := td.Axes
@@ -1854,9 +1875,11 @@ func assemblePrismBenchTrialIR(
 			Axes:          axes,
 			Mounted:       td.Mounted,
 			ModelSlots:    td.ModelSlots,
-			DisplayStatus: displayStatus,
-			Score:         scorePtr,
-			Passed:        passedPtr,
+			DisplayStatus:      displayStatus,
+			Score:              scorePtr,
+			Passed:             passedPtr,
+			PrimaryMetric:      primaryMetric,
+			PrimaryMetricValue: primaryMetricVal,
 			Metrics: ir.TrialMetrics{
 				Turns:              turns,
 				MessageCount:       totalMessages,
@@ -1909,8 +1932,15 @@ func assemblePrismBenchTrialIR(
 }
 
 func resolvePrismBenchDisplayStatus(td pbTrialDoc, reward *ir.Reward, rewardOverridesStaleStatus bool) ir.DisplayStatus {
-	if rewardOverridesStaleStatus && reward != nil && reward.Status != "pending_evaluation" {
+	rewardStatus := ""
+	if reward != nil {
+		rewardStatus = strings.ToLower(strings.TrimSpace(reward.Status))
+	}
+	if rewardOverridesStaleStatus && reward != nil && rewardStatus != "pending_evaluation" {
 		if td.Status == "" || td.Status == "running" || td.Status == "grading" || td.Status == "pending" {
+			if rewardStatus == "evaluated" {
+				return ir.StatusEvaluated
+			}
 			if reward.Passed {
 				return ir.StatusPassed
 			}
@@ -1929,8 +1959,11 @@ func resolvePrismBenchDisplayStatus(td pbTrialDoc, reward *ir.Reward, rewardOver
 		return ir.StatusFailed
 	}
 	if reward != nil {
-		if reward.Status == "pending_evaluation" {
+		if rewardStatus == "pending_evaluation" {
 			return ir.StatusPendingEvaluation
+		}
+		if rewardStatus == "evaluated" {
+			return ir.StatusEvaluated
 		}
 		if reward.Passed {
 			return ir.StatusPassed

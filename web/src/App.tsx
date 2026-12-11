@@ -40,6 +40,7 @@ import {
   formatCost,
   formatDuration,
   formatPct,
+  formatPrimaryMetricChip,
   formatTokens,
   getStatusClasses,
 } from './utils/format';
@@ -1468,13 +1469,35 @@ function PrismTrajApp() {
 
                     {(() => {
                       const st = getStatusClasses(ir.summary.display_status);
+                      const statusText =
+                        ir.summary.display_status === 'evaluated'
+                          ? t('statusEvaluated')
+                          : ir.summary.display_status;
+                      const pmVal =
+                        ir.outcome.reward?.primary_metric && ir.outcome.reward.metrics
+                          ? ir.outcome.reward.metrics[ir.outcome.reward.primary_metric]
+                          : ir.summary.primary_metric_value;
+                      const pmChip = formatPrimaryMetricChip(
+                        ir.outcome.reward?.primary_metric ?? ir.summary.primary_metric,
+                        pmVal,
+                        true
+                      );
                       return (
-                        <span
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold uppercase ${st.bg} ${st.text} ${st.border}`}
-                        >
-                          <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} />
-                          {ir.summary.display_status}
-                        </span>
+                        <>
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold uppercase ${st.bg} ${st.text} ${st.border}`}
+                          >
+                            <span className={`w-1.5 h-1.5 rounded-full ${st.dot}`} />
+                            {statusText}
+                          </span>
+                          {pmChip && (
+                            <span
+                              className="inline-flex items-center px-2 py-0.5 rounded-full border border-teal-500/30 bg-teal-500/12 dark:bg-teal-500/18 text-teal-700 dark:text-teal-300 font-mono text-[10.5px] font-semibold tabular-nums shrink-0"
+                            >
+                              {pmChip}
+                            </span>
+                          )}
+                        </>
                       );
                     })()}
 

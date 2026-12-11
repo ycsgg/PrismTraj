@@ -24,6 +24,7 @@ import { useI18n } from '../i18n';
 import {
   formatCost,
   formatDuration,
+  formatPrimaryMetricChip,
   getStatusClasses,
   hashStringDeterministic,
 } from '../utils/format';
@@ -33,7 +34,7 @@ import {
   type UnifiedSessionItem,
 } from '../utils/curation';
 
-export type TrialFilter = 'all' | 'passed' | 'failed' | 'issues';
+export type TrialFilter = 'all' | 'passed' | 'failed' | 'evaluated' | 'issues';
 export type TrialSort = 'score' | 'turns' | 'cost' | 'duration' | 'random';
 
 interface SessionGroup {
@@ -105,6 +106,7 @@ export const LeftSidebar = React.memo(function LeftSidebar({
       if (filter === 'failed' && tr.display_status !== 'failed' && tr.display_status !== 'abandoned') {
         return false;
       }
+      if (filter === 'evaluated' && tr.display_status !== 'evaluated') return false;
       if (filter === 'issues' && tr.issue_count === 0) return false;
       if (q) {
         const hay = [
@@ -592,6 +594,7 @@ export const LeftSidebar = React.memo(function LeftSidebar({
                   ['all', t('filterAll')],
                   ['passed', t('filterPassed')],
                   ['failed', t('filterFailed')],
+                  ['evaluated', t('filterEvaluated')],
                   ['issues', t('filterIssues')],
                 ] as const
               ).map(([key, label]) => (
@@ -658,13 +661,46 @@ export const LeftSidebar = React.memo(function LeftSidebar({
                           {tr.task_id}
                         </span>
                       </div>
-                      {tr.score !== undefined && (
-                        <span
-                          className={`font-mono text-[11px] font-bold tabular-nums px-1.5 py-0 rounded ${st.bg} ${st.text}`}
-                        >
-                          {(tr.score * 100).toFixed(0)}
-                        </span>
-                      )}
+                      {(() => {
+                        const pmChip = formatPrimaryMetricChip(
+                          tr.primary_metric,
+                          tr.primary_metric_value,
+                          false
+                        );
+                        if (pmChip) {
+                          return (
+                            <span
+                              title={
+                                tr.primary_metric
+                                  ? `${tr.primary_metric}: ${pmChip}`
+                                  : pmChip
+                              }
+                              className={`font-mono text-[10.5px] font-bold tabular-nums px-1.5 py-0 rounded border shrink-0 max-w-[110px] truncate ${st.bg} ${st.text} ${st.border}`}
+                            >
+                              {pmChip}
+                            </span>
+                          );
+                        }
+                        if (tr.display_status === 'evaluated') {
+                          return (
+                            <span
+                              className={`font-mono text-[10px] font-bold px-1.5 py-0 rounded border shrink-0 ${st.bg} ${st.text} ${st.border}`}
+                            >
+                              {tr.score !== undefined ? tr.score.toFixed(2) : t('statusEvaluated')}
+                            </span>
+                          );
+                        }
+                        if (tr.score !== undefined) {
+                          return (
+                            <span
+                              className={`font-mono text-[11px] font-bold tabular-nums px-1.5 py-0 rounded ${st.bg} ${st.text}`}
+                            >
+                              {(tr.score * 100).toFixed(0)}
+                            </span>
+                          );
+                        }
+                        return null;
+                      })()}
                     </div>
 
                     <div className="mt-1 flex flex-wrap gap-1">

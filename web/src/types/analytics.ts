@@ -106,7 +106,7 @@ export interface DivergenceInfo {
   summary: string;
 }
 
-export type FlipQuadrant = 'both_pass' | 'a_only' | 'b_only' | 'both_fail';
+export type FlipQuadrant = 'both_pass' | 'a_only' | 'b_only' | 'both_fail' | 'evaluated';
 
 export interface ABTaskPair {
   pair_key: string;
@@ -139,6 +139,7 @@ export interface ABCompareResponse {
     a_only: number;
     b_only: number;
     both_fail: number;
+    evaluated?: number;
   };
   pairs: ABTaskPair[];
 }

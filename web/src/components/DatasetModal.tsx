@@ -8,6 +8,7 @@ import {
   RefreshCw,
   CheckCircle2,
   XCircle,
+  BarChart3,
   Database,
   AlertCircle,
 } from 'lucide-react';
@@ -248,6 +249,15 @@ export function DatasetModal({
                           <XCircle className="w-3.5 h-3.5" />
                           {ds.failed_count}
                         </span>
+                        {(ds.evaluated_count ?? 0) > 0 && (
+                          <span
+                            title={t('statusEvaluated')}
+                            className="inline-flex items-center gap-1 text-teal-600 dark:text-teal-400 font-semibold"
+                          >
+                            <BarChart3 className="w-3.5 h-3.5" />
+                            {ds.evaluated_count}
+                          </span>
+                        )}
                         <span className="text-[var(--pt-text-secondary)]">
                           {formatCost(ds.total_cost_native, ds.currency)}
                         </span>

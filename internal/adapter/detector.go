@@ -271,10 +271,13 @@ func loadSingleFile(path, datasetID string, sourceKind ir.SourceKind, label stri
 		TrialCount: len(trials),
 	}
 	for _, tr := range trials {
-		if tr.IR.Summary.DisplayStatus == ir.StatusPassed {
+		switch tr.IR.Summary.DisplayStatus {
+		case ir.StatusPassed:
 			job.PassedCount++
-		} else if tr.IR.Summary.DisplayStatus == ir.StatusFailed || tr.IR.Summary.DisplayStatus == ir.StatusAbandoned {
+		case ir.StatusFailed, ir.StatusAbandoned:
 			job.FailedCount++
+		case ir.StatusEvaluated:
+			job.EvaluatedCount++
 		}
 	}
 
@@ -417,10 +420,13 @@ func loadGenericDir(dir, datasetID string, sourceKind ir.SourceKind, label strin
 		TrialCount: len(trials),
 	}
 	for _, tr := range trials {
-		if tr.IR.Summary.DisplayStatus == ir.StatusPassed {
+		switch tr.IR.Summary.DisplayStatus {
+		case ir.StatusPassed:
 			job.PassedCount++
-		} else if tr.IR.Summary.DisplayStatus == ir.StatusFailed || tr.IR.Summary.DisplayStatus == ir.StatusAbandoned {
+		case ir.StatusFailed, ir.StatusAbandoned:
 			job.FailedCount++
+		case ir.StatusEvaluated:
+			job.EvaluatedCount++
 		}
 	}
 

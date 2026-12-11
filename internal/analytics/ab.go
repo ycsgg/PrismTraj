@@ -61,7 +61,7 @@ type ABTaskPair struct {
 	PairKey     string            `json:"pair_key"`
 	TaskID      string            `json:"task_id"`
 	ControlAxes map[string]string `json:"control_axes"`
-	Quadrant    string            `json:"quadrant"` // both_pass | a_only | b_only | both_fail
+	Quadrant    string            `json:"quadrant"` // both_pass | a_only | b_only | both_fail | evaluated
 	TrialA      ir.TrialSummary   `json:"trial_a"`
 	TrialB      ir.TrialSummary   `json:"trial_b"`
 	DeltaScore  float64           `json:"delta_score"`
@@ -71,12 +71,13 @@ type ABTaskPair struct {
 	Divergence  *DivergenceInfo   `json:"divergence,omitempty"`
 }
 
-// FlipCounts tallies the 4 pass/fail outcome quadrants across matched pairs.
+// FlipCounts tallies the 4 pass/fail outcome quadrants across matched pairs (plus non-binary evaluated pairs).
 type FlipCounts struct {
-	BothPass int `json:"both_pass"`
-	AOnly    int `json:"a_only"`
-	BOnly    int `json:"b_only"`
-	BothFail int `json:"both_fail"`
+	BothPass  int `json:"both_pass"`
+	AOnly     int `json:"a_only"`
+	BOnly     int `json:"b_only"`
+	BothFail  int `json:"both_fail"`
+	Evaluated int `json:"evaluated,omitempty"`
 }
 
 // ABCompareResponse is returned by POST /api/v1/analytics/ab-compare.
@@ -196,22 +197,29 @@ func ComputeABCompare(records []*ir.TrialRecord, req ABCompareRequest) *ABCompar
 			ra, rb := listA[i], listB[i]
 			sa, sb := ra.IR.Summary, rb.IR.Summary
 
-			pA := sa.DisplayStatus == ir.StatusPassed
-			pB := sb.DisplayStatus == ir.StatusPassed
 			quad := "both_fail"
-			switch {
-			case pA && pB:
-				quad = "both_pass"
-				flip.BothPass++
-			case pA && !pB:
-				quad = "a_only"
-				flip.AOnly++
-			case !pA && pB:
-				quad = "b_only"
-				flip.BOnly++
-			default:
-				quad = "both_fail"
-				flip.BothFail++
+			if sa.DisplayStatus == ir.StatusEvaluated || sb.DisplayStatus == ir.StatusEvaluated {
+				quad = "evaluated"
+				flip.Evaluated++
+			} else {
+				pA := sa.DisplayStatus == ir.StatusPassed
+				pB := sb.DisplayStatus == ir.StatusPassed
+				switch {
+				case pA && pB:
+					quad = "both_pass"
+					flip.BothPass++
+				case pA && !pB:
+					quad = "a_only"
+					flip.AOnly++
+				case !pA && pB:
+					quad = "b_only"
+					flip.BOnly++
+				default:
+					quad = "both_fail"
+					flip.BothFail++
+				}
+				passA = append(passA, boolToPct(pA))
+				passB = append(passB, boolToPct(pB))
 			}
 
 			scA := trialNumericScore(sa)
@@ -225,8 +233,6 @@ func ComputeABCompare(records []*ir.TrialRecord, req ABCompareRequest) *ABCompar
 				currency = sb.Metrics.Currency
 			}
 
-			passA = append(passA, boolToPct(pA))
-			passB = append(passB, boolToPct(pB))
 			scoreA = append(scoreA, scA)
 			scoreB = append(scoreB, scB)
 			costA = append(costA, cA)
@@ -270,15 +276,18 @@ func ComputeABCompare(records []*ir.TrialRecord, req ABCompareRequest) *ABCompar
 	}
 
 	// Build paired statistical metric rows
-	metrics := []ABMetricRow{
-		buildPassRateRow(passA, passB, flip.AOnly, flip.BOnly),
+	metrics := make([]ABMetricRow, 0, 8)
+	if len(passA) > 0 {
+		metrics = append(metrics, buildPassRateRow(passA, passB, flip.AOnly, flip.BOnly))
+	}
+	metrics = append(metrics,
 		buildContinuousRow("score", "Avg Score", "", true, scoreA, scoreB, 101, 4),
 		buildContinuousRow("cost", "Avg Cost", "$", false, costA, costB, 102, 6),
 		buildContinuousRow("duration", "Avg Duration", "ms", false, durA, durB, 103, 1),
 		buildContinuousRow("turns", "Avg Turns", "", false, turnsA, turnsB, 104, 2),
 		buildContinuousRow("tokens", "Avg Tokens", "tok", false, tokA, tokB, 105, 0),
 		buildContinuousRow("cache_hit", "KV Cache Hit", "%", true, cacheA, cacheB, 106, 2),
-	}
+	)
 	if len(tpsA) > 0 {
 		metrics = append(metrics, buildContinuousRow("tps", "Throughput (TPS)", "tok/s", true, tpsA, tpsB, 107, 1))
 	}

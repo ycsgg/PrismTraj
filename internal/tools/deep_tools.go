@@ -186,6 +186,123 @@ func (r *Registry) registerDeepTools() {
 	})
 }
 
+func compactMetricMap(metrics map[string]ir.MetricValue, maxKeys int) map[string]ir.MetricValue {
+	keys := make([]string, 0, len(metrics))
+	for k := range metrics {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if maxKeys > 0 && len(keys) > maxKeys {
+		keys = keys[:maxKeys]
+	}
+	out := make(map[string]ir.MetricValue, len(keys))
+	for _, k := range keys {
+		mv := metrics[k]
+		if len(mv.Text) > 160 {
+			mv.Text = ClipHead(mv.Text, 160)
+		}
+		out[k] = mv
+	}
+	return out
+}
+
+func compactMilestonesSummary(milestones []ir.MilestoneResult, maxItems int) map[string]any {
+	achieved := 0
+	items := make([]map[string]any, 0, min(len(milestones), maxItems))
+	for _, ms := range milestones {
+		if ms.Achieved {
+			achieved++
+		}
+		if len(items) >= maxItems {
+			continue
+		}
+		entry := map[string]any{
+			"id":       ms.ID,
+			"achieved": ms.Achieved,
+		}
+		if ms.Label != "" {
+			entry["label"] = ClipHead(ms.Label, 64)
+		}
+		if ms.Group != "" {
+			entry["group"] = ms.Group
+		}
+		if ms.Value != nil {
+			entry["value"] = *ms.Value
+		}
+		if ms.MaxValue != nil {
+			entry["max_value"] = *ms.MaxValue
+		}
+		if ms.AchievedAtMS != nil {
+			entry["achieved_at_ms"] = *ms.AchievedAtMS
+		}
+		if ms.Detail != "" {
+			entry["detail"] = ClipHead(ms.Detail, 120)
+		}
+		items = append(items, entry)
+	}
+	res := map[string]any{
+		"achieved": achieved,
+		"total":    len(milestones),
+		"items":    items,
+	}
+	if len(milestones) > maxItems {
+		res["truncated"] = true
+	}
+	return res
+}
+
+func compactObservationsSummary(obs []ir.Observation, maxItems int) map[string]any {
+	items := make([]map[string]any, 0, min(len(obs), maxItems))
+	for i, ob := range obs {
+		if i >= maxItems {
+			break
+		}
+		entry := map[string]any{
+			"id":     ob.ID,
+			"source": ob.Source,
+		}
+		if ob.EvaluatorID != "" {
+			entry["evaluator_id"] = ob.EvaluatorID
+		} else if ob.JudgeID != "" {
+			entry["judge_id"] = ob.JudgeID
+		}
+		if ob.InputScope != "" {
+			entry["input_scope"] = ob.InputScope
+		}
+		if ob.Passed != nil {
+			entry["passed"] = *ob.Passed
+		}
+		if ob.Score != nil {
+			entry["score"] = *ob.Score
+		}
+		if len(ob.Metrics) > 0 {
+			entry["metrics"] = compactMetricMap(ob.Metrics, 12)
+		}
+		if len(ob.Milestones) > 0 {
+			ach := 0
+			for _, ms := range ob.Milestones {
+				if ms.Achieved {
+					ach++
+				}
+			}
+			entry["milestones_achieved"] = ach
+			entry["milestones_total"] = len(ob.Milestones)
+		}
+		if ob.Rationale != "" {
+			entry["rationale"] = ClipHead(ob.Rationale, 240)
+		}
+		items = append(items, entry)
+	}
+	res := map[string]any{
+		"total": len(obs),
+		"items": items,
+	}
+	if len(obs) > maxItems {
+		res["truncated"] = true
+	}
+	return res
+}
+
 func (r *Registry) handleTrialDigest(rawArgs json.RawMessage) *CallResult {
 	var args struct {
 		TrialID       string `json:"trial_id"`
@@ -211,10 +328,21 @@ func (r *Registry) handleTrialDigest(rawArgs json.RawMessage) *CallResult {
 	// 2. Compact outcome.
 	outcomeMap := map[string]any{"display_status": rec.IR.Outcome.DisplayStatus}
 	if rw := rec.IR.Outcome.Reward; rw != nil {
-		outcomeMap["passed"] = rw.Passed
+		if rec.IR.Summary.Passed != nil {
+			outcomeMap["passed"] = *rec.IR.Summary.Passed
+		}
 		outcomeMap["score"] = rw.Score
 		if rw.Status != "" {
 			outcomeMap["status"] = rw.Status
+		}
+		if rw.PrimaryMetric != "" {
+			outcomeMap["primary_metric"] = rw.PrimaryMetric
+		}
+		if len(rw.Metrics) > 0 {
+			outcomeMap["metrics"] = compactMetricMap(rw.Metrics, 24)
+		}
+		if len(rw.Milestones) > 0 {
+			outcomeMap["milestones"] = compactMilestonesSummary(rw.Milestones, 20)
 		}
 		if len(rw.Breakdown) > 0 {
 			outcomeMap["breakdown"] = rw.Breakdown
@@ -225,6 +353,9 @@ func (r *Registry) handleTrialDigest(rawArgs json.RawMessage) *CallResult {
 				outcomeMap["verifier_truncated"] = true
 			}
 		}
+	}
+	if len(rec.IR.Outcome.Observations) > 0 {
+		outcomeMap["observations"] = compactObservationsSummary(rec.IR.Outcome.Observations, 8)
 	}
 
 	// 3. Conversations summary (compact topology with curated title/role if present).

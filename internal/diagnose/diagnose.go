@@ -240,7 +240,7 @@ func AnalyzeTrial(rec *ir.TrialRecord, tl *ir.TimelineReport) []ir.Diagnostic {
 	}
 
 	// 4. Premature give-up cues near end of a failed trajectory with network usage
-	if rec.IR.Summary.Metrics.NetRequests > 0 && rec.IR.Summary.DisplayStatus != ir.StatusPassed {
+	if rec.IR.Summary.Metrics.NetRequests > 0 && rec.IR.Summary.DisplayStatus != ir.StatusPassed && rec.IR.Summary.DisplayStatus != ir.StatusEvaluated {
 		if len(rec.IR.Conversations) > 0 {
 			mainConv := rec.IR.Conversations[0]
 			if len(mainConv.Segments) > 0 {

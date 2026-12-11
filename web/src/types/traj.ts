@@ -12,11 +12,55 @@ export type DatasetFormat =
 export type DisplayStatus =
   | 'passed'
   | 'failed'
+  | 'evaluated'
   | 'pending_evaluation'
   | 'abandoned'
   | 'running'
   | 'cancelled'
   | 'unknown';
+
+export interface MetricValue {
+  kind: 'bool' | 'number' | 'category' | 'text' | string;
+  bool?: boolean;
+  number?: number;
+  text?: string;
+  unit?: string;
+  direction?: 'higher' | 'lower' | 'none' | string;
+  baseline?: number;
+  min?: number;
+  max?: number;
+  is_gate?: boolean;
+  evaluator_id?: string;
+}
+
+export interface MilestoneResult {
+  id: string;
+  label?: string;
+  group?: string;
+  order?: number;
+  achieved: boolean;
+  value?: number;
+  max_value?: number;
+  achieved_at?: string;
+  achieved_at_ms?: number;
+  detail?: string;
+}
+
+export interface ObservationRecord {
+  id: string;
+  trial_id: string;
+  job_id: string;
+  source: string;
+  judge_id?: string;
+  evaluator_id?: string;
+  input_scope?: string;
+  passed?: boolean;
+  score?: number;
+  metrics?: Record<string, MetricValue>;
+  milestones?: MilestoneResult[];
+  rationale?: string;
+  created_at: string;
+}
 
 export interface DatasetSummary {
   id: string;
@@ -29,6 +73,7 @@ export interface DatasetSummary {
   trial_count: number;
   passed_count: number;
   failed_count: number;
+  evaluated_count?: number;
   total_cost_native: number;
   currency: string;
   loaded_at: string;
@@ -57,6 +102,7 @@ export interface JobSummary {
   trial_count: number;
   passed_count: number;
   failed_count: number;
+  evaluated_count?: number;
   axes_order?: string[];
 }
 
@@ -101,6 +147,8 @@ export interface TrialSummary {
   display_status: DisplayStatus;
   score?: number;
   passed?: boolean;
+  primary_metric?: string;
+  primary_metric_value?: MetricValue;
   issue_count: number;
   metrics: TrialMetrics;
   started_at?: string;
@@ -275,14 +323,19 @@ export interface RewardOutcome {
   passed: boolean;
   score: number;
   status?: string;
+  primary_metric?: string;
+  metrics?: Record<string, MetricValue>;
+  milestones?: MilestoneResult[];
   breakdown?: Record<string, number>;
   verifier_output?: string;
+  graded_at?: string;
+  extra?: Record<string, unknown>;
 }
 
 export interface TrialOutcome {
   display_status: DisplayStatus;
   reward?: RewardOutcome;
-  observations?: unknown[];
+  observations?: ObservationRecord[];
   comparisons?: unknown[];
   deliverables?: unknown[];
 }
