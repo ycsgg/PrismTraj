@@ -4,6 +4,7 @@ export type DatasetFormat =
   | 'prismbench-v1'
   | 'claude-code'
   | 'codex-cli'
+  | 'antigravity'
   | 'atif-v1'
   | 'trajviewer-v1'
   | 'generic-jsonl';

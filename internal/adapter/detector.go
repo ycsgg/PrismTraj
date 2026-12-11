@@ -61,7 +61,15 @@ func LoadPath(path string, sourceKind ir.SourceKind, label string) (*ir.DatasetB
 		return loadPrismBenchRunsRoot(absPath, jobDirs, datasetID, sourceKind, label)
 	}
 
-	// 3. Generic directory scan of trajectory files (.jsonl / .json).
+	// 3. Check if directory is a single Antigravity conversation dir or brain root.
+	if tp := resolveAGYTranscriptPath(absPath); tp != "" {
+		return loadAGYBrainDir(absPath, []string{tp}, datasetID, sourceKind, label)
+	}
+	if agyFiles := findAGYTranscriptFiles(absPath); len(agyFiles) > 0 {
+		return loadAGYBrainDir(absPath, agyFiles, datasetID, sourceKind, label)
+	}
+
+	// 4. Generic directory scan of trajectory files (.jsonl / .json).
 	return loadGenericDir(absPath, datasetID, sourceKind, label)
 }
 
@@ -159,17 +167,21 @@ func detectFileFormat(path string) (ir.FormatKind, error) {
 				return ir.FormatATIFV1, nil
 			}
 		}
+		// Antigravity (AGY) transcript JSONL
+		if isAGYRecordObject(obj) {
+			return ir.FormatAntigravity, nil
+		}
 		// PrismBench standalone llm_trace.jsonl
 		if asString(obj["stream"]) == "llm" && (obj["trial_id"] != nil || obj["ttft_ms"] != nil) {
 			return ir.FormatPrismBenchV1, nil
 		}
 		// Codex CLI session JSONL
 		t := asString(obj["type"])
-		if t == "session_meta" || t == "response_item" || t == "event_msg" || t == "turn_context" {
+		if t == "session_meta" || t == "response_item" || t == "event_msg" || t == "turn_context" || t == "token_usage_record" || t == "compacted" {
 			return ir.FormatCodexCLI, nil
 		}
 		// Claude Code JSONL
-		if obj["sessionId"] != nil || obj["parentUuid"] != nil || t == "file-history-snapshot" || t == "progress" ||
+		if obj["sessionId"] != nil || obj["parentUuid"] != nil || t == "file-history-snapshot" || t == "progress" || t == "queue-operation" ||
 			((t == "user" || t == "assistant" || t == "system" || t == "summary") && obj["uuid"] != nil) {
 			return ir.FormatClaudeCode, nil
 		}
@@ -183,6 +195,9 @@ func detectFileFormat(path string) (ir.FormatKind, error) {
 	}
 
 	// Fallback check on raw text markers for multi-line JSONL where line 1 is metadata
+	if strings.Contains(sample, `"step_index"`) && (strings.Contains(sample, `"PLANNER_RESPONSE"`) || strings.Contains(sample, `"USER_INPUT"`) || strings.Contains(sample, `"SYSTEM_MESSAGE"`)) {
+		return ir.FormatAntigravity, nil
+	}
 	if strings.Contains(sample, `"session_meta"`) || strings.Contains(sample, `"response_item"`) {
 		return ir.FormatCodexCLI, nil
 	}
@@ -218,6 +233,12 @@ func loadSingleFile(path, datasetID string, sourceKind ir.SourceKind, label stri
 		trials = []*ir.TrialRecord{tr}
 	case ir.FormatCodexCLI:
 		tr, err := parseCodexFile(path, datasetID, "default")
+		if err != nil {
+			return nil, err
+		}
+		trials = []*ir.TrialRecord{tr}
+	case ir.FormatAntigravity:
+		tr, err := parseAGYFile(path, datasetID, "default")
 		if err != nil {
 			return nil, err
 		}
@@ -282,13 +303,19 @@ func loadGenericDir(dir, datasetID string, sourceKind ir.SourceKind, label strin
 		}
 		name := d.Name()
 		if d.IsDir() {
-			if p != dir && (strings.HasPrefix(name, ".") || name == "node_modules" || name == "subagents") {
+			if p != dir && ((strings.HasPrefix(name, ".") && name != ".system_generated") || name == "node_modules" || name == "subagents") {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 		lower := strings.ToLower(name)
 		if strings.HasSuffix(lower, ".jsonl") || strings.HasSuffix(lower, ".json") {
+			if lower == "transcript.jsonl" {
+				// Avoid duplicate trial if sibling transcript_full.jsonl exists.
+				if info, statErr := os.Stat(filepath.Join(filepath.Dir(p), "transcript_full.jsonl")); statErr == nil && !info.IsDir() && info.Size() > 0 {
+					return nil
+				}
+			}
 			files = append(files, p)
 		}
 		return nil

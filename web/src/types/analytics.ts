@@ -361,12 +361,88 @@ export interface FunnelGroupRow {
   top_tools: string[];
 }
 
+export interface ShellCommandRow {
+  command: string;
+  base_command: string;
+  is_glue?: boolean;
+  occurrences: number;
+  shell_calls: number;
+  shell_errors: number;
+  error_rate_pct: number;
+  trials_used: number;
+  trial_coverage_pct: number;
+  sample_trials: FunnelTrialRef[];
+  call_refs?: FunnelCallRef[];
+}
+
+export interface ShellFunnelSummary {
+  total_shell_calls: number;
+  total_subcommands: number;
+  unique_commands: number;
+  unique_domain_commands: number;
+  glue_subcommands: number;
+  parse_fallback_calls?: number;
+  commands: ShellCommandRow[];
+}
+
+export interface ToolDockPodRow {
+  pod: string;
+  executions: number;
+  errors: number;
+  timeouts: number;
+  error_rate_pct: number;
+  total_ms: number;
+  avg_ms: number;
+  p95_ms: number;
+  cold_start_ms: number;
+  top_commands: string[];
+}
+
+export interface ToolDockCommandRow {
+  name: string;
+  pod?: string;
+  cmd: string;
+  executions: number;
+  succeeded: number;
+  errors: number;
+  timeouts: number;
+  self_healed: number;
+  error_rate_pct: number;
+  total_ms: number;
+  avg_ms: number;
+  p95_ms: number;
+  cold_start_ms: number;
+  trials_used: number;
+  trial_coverage_pct: number;
+  sample_trials: FunnelTrialRef[];
+  call_refs?: FunnelCallRef[];
+}
+
+export interface ToolDockFunnelSummary {
+  has_runtime_trace: boolean;
+  total_executions: number;
+  succeeded_executions: number;
+  error_executions: number;
+  timeout_executions: number;
+  self_healed_executions: number;
+  error_rate_pct: number;
+  timeout_rate_pct: number;
+  total_duration_ms: number;
+  total_cold_start_ms: number;
+  unique_pods: number;
+  unique_commands: number;
+  pods: ToolDockPodRow[];
+  commands: ToolDockCommandRow[];
+}
+
 export interface FunnelResponse {
   total_trials: number;
   available_axes: string[];
   axis_values: Record<string, string[]>;
   group_by: string;
   tool_funnel: ToolFunnelSummary;
+  shell_funnel?: ShellFunnelSummary;
+  tooldock_funnel?: ToolDockFunnelSummary;
   net_funnel: NetFunnelSummary;
   by_group: FunnelGroupRow[];
 }

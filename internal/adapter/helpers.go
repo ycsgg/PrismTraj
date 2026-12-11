@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
+	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -1011,4 +1014,153 @@ func finalizeDatasetSummary(bundle *ir.DatasetBundle) {
 	if bundle.Summary.Currency == "" {
 		bundle.Summary.Currency = "USD"
 	}
+}
+
+const maxInlineImageBytes int64 = 4 << 20 // 4 MiB
+
+// inferImageMediaType guesses a standard image MIME type from a file path or URL extension.
+func inferImageMediaType(p string) string {
+	ext := strings.ToLower(filepath.Ext(p))
+	switch ext {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".svg":
+		return "image/svg+xml"
+	case ".bmp":
+		return "image/bmp"
+	case ".avif":
+		return "image/avif"
+	default:
+		return "image/png"
+	}
+}
+
+// inlineLocalImageIfSafe resolves refPath (relative path or file:// URI) inside baseDir,
+// verifies it does not escape baseDir, is a regular file <= 4 MiB, and encodes it as a data URL.
+func inlineLocalImageIfSafe(baseDir, refPath, mediaType string) (dataURL, resolvedMediaType string, sizeBytes int64, ok bool) {
+	refPath = strings.TrimSpace(refPath)
+	if baseDir == "" || refPath == "" {
+		return "", mediaType, 0, false
+	}
+	if strings.HasPrefix(refPath, "data:") || strings.HasPrefix(refPath, "http://") || strings.HasPrefix(refPath, "https://") {
+		return "", mediaType, 0, false
+	}
+
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", mediaType, 0, false
+	}
+	if evalBase, err := filepath.EvalSymlinks(absBase); err == nil {
+		absBase = evalBase
+	}
+
+	var candidate string
+	if strings.HasPrefix(refPath, "file://") {
+		u, err := url.Parse(refPath)
+		if err != nil || u.Path == "" {
+			return "", mediaType, 0, false
+		}
+		candidate = filepath.Clean(u.Path)
+	} else if filepath.IsAbs(refPath) {
+		candidate = filepath.Clean(refPath)
+	} else {
+		candidate = filepath.Join(absBase, filepath.Clean(refPath))
+	}
+
+	absCand, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", mediaType, 0, false
+	}
+	info, err := os.Lstat(absCand)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxInlineImageBytes {
+		return "", mediaType, 0, false
+	}
+	if evalCand, err := filepath.EvalSymlinks(absCand); err == nil {
+		absCand = evalCand
+	}
+	rel, err := filepath.Rel(absBase, absCand)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", mediaType, 0, false
+	}
+
+	raw, err := os.ReadFile(absCand)
+	if err != nil || int64(len(raw)) > maxInlineImageBytes {
+		return "", mediaType, 0, false
+	}
+	mt := strings.TrimSpace(mediaType)
+	if mt == "" {
+		mt = inferImageMediaType(absCand)
+	}
+	return "data:" + mt + ";base64," + base64.StdEncoding.EncodeToString(raw), mt, int64(len(raw)), true
+}
+
+// parseDataURLMeta extracts media type and approximate decoded byte size from a data: URL.
+func parseDataURLMeta(u string) (mediaType string, dataBytes int64) {
+	if !strings.HasPrefix(u, "data:") {
+		return "", 0
+	}
+	comma := strings.IndexByte(u, ',')
+	if comma < 0 {
+		return "", 0
+	}
+	header := u[len("data:"):comma]
+	payload := u[comma+1:]
+	parts := strings.Split(header, ";")
+	if len(parts) > 0 && parts[0] != "" {
+		mediaType = parts[0]
+	}
+	if strings.Contains(header, "base64") {
+		dataBytes = int64(len(payload) * 3 / 4)
+	} else {
+		dataBytes = int64(len(payload))
+	}
+	return mediaType, dataBytes
+}
+
+// buildReadableSessionName builds a concise human-readable trial/session title from cwd and first user prompt.
+func buildReadableSessionName(cwd, firstUserPrompt, fallback string) string {
+	cwdBase := ""
+	if c := strings.TrimSpace(cwd); c != "" {
+		b := filepath.Base(filepath.Clean(c))
+		if b != "" && b != "." && b != "/" && b != string(filepath.Separator) {
+			cwdBase = b
+		}
+	}
+	prompt := truncateText(firstUserPrompt, 56)
+	switch {
+	case cwdBase != "" && prompt != "":
+		return cwdBase + " · " + prompt
+	case prompt != "":
+		return prompt
+	case cwdBase != "" && fallback != "":
+		return cwdBase + " · " + fallback
+	case cwdBase != "":
+		return cwdBase
+	default:
+		return fallback
+	}
+}
+
+// parseEpochTime parses an integer/float Unix timestamp (in ms or s) or RFC3339 string.
+func parseEpochTime(v any) *time.Time {
+	if s, ok := v.(string); ok {
+		return parseTime(s)
+	}
+	n, ok := asInt64(v)
+	if !ok || n <= 0 {
+		return nil
+	}
+	var t time.Time
+	if n > 1_000_000_000_000 { // milliseconds
+		t = time.UnixMilli(n).UTC()
+	} else {
+		t = time.Unix(n, 0).UTC()
+	}
+	return &t
 }

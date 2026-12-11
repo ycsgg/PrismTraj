@@ -23,6 +23,7 @@ const (
 	FormatATIFV1       FormatKind = "atif-v1"
 	FormatClaudeCode   FormatKind = "claude-code"
 	FormatCodexCLI     FormatKind = "codex-cli"
+	FormatAntigravity  FormatKind = "antigravity"
 	FormatTrajViewerV1 FormatKind = "trajviewer-v1"
 	FormatGenericJSONL FormatKind = "generic-jsonl"
 )

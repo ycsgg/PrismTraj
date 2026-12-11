@@ -146,15 +146,135 @@ type FunnelGroupRow struct {
 	TopTools           []string `json:"top_tools"`
 }
 
+// ShellCommandRow aggregates AST-extracted shell command usage across scoped trials.
+type ShellCommandRow struct {
+	Command          string           `json:"command"`
+	BaseCommand      string           `json:"base_command"`
+	IsGlue           bool             `json:"is_glue,omitempty"`
+	Occurrences      int              `json:"occurrences"`
+	ShellCalls       int              `json:"shell_calls"`
+	ShellErrors      int              `json:"shell_errors"`
+	ErrorRatePct     float64          `json:"error_rate_pct"`
+	TrialsUsed       int              `json:"trials_used"`
+	TrialCoveragePct float64          `json:"trial_coverage_pct"`
+	SampleTrials     []FunnelTrialRef `json:"sample_trials"`
+	CallRefs         []FunnelCallRef  `json:"call_refs,omitempty"`
+}
+
+// ShellFunnelSummary aggregates universal AST-parsed shell commands inside shell tool calls.
+type ShellFunnelSummary struct {
+	TotalShellCalls      int               `json:"total_shell_calls"`
+	TotalSubcommands     int               `json:"total_subcommands"`
+	UniqueCommands       int               `json:"unique_commands"`
+	UniqueDomainCommands int               `json:"unique_domain_commands"`
+	GlueSubcommands      int               `json:"glue_subcommands"`
+	ParseFallbackCalls   int               `json:"parse_fallback_calls,omitempty"`
+	Commands             []ShellCommandRow `json:"commands"`
+}
+
+// ToolDockPodRow aggregates real runtime execution metrics for one ToolDock pod.
+type ToolDockPodRow struct {
+	Pod          string   `json:"pod"`
+	Executions   int      `json:"executions"`
+	Errors       int      `json:"errors"`
+	Timeouts     int      `json:"timeouts"`
+	ErrorRatePct float64  `json:"error_rate_pct"`
+	TotalMS      int64    `json:"total_ms"`
+	AvgMS        float64  `json:"avg_ms"`
+	P95MS        int64    `json:"p95_ms"`
+	ColdStartMS  int64    `json:"cold_start_ms"`
+	TopCommands  []string `json:"top_commands"`
+}
+
+// ToolDockCommandRow aggregates real runtime execution metrics for one ToolDock command.
+type ToolDockCommandRow struct {
+	Name             string           `json:"name"`
+	Pod              string           `json:"pod,omitempty"`
+	Cmd              string           `json:"cmd"`
+	Executions       int              `json:"executions"`
+	Succeeded        int              `json:"succeeded"`
+	Errors           int              `json:"errors"`
+	Timeouts         int              `json:"timeouts"`
+	SelfHealed       int              `json:"self_healed"`
+	ErrorRatePct     float64          `json:"error_rate_pct"`
+	TotalMS          int64            `json:"total_ms"`
+	AvgMS            float64          `json:"avg_ms"`
+	P95MS            int64            `json:"p95_ms"`
+	ColdStartMS      int64            `json:"cold_start_ms"`
+	TrialsUsed       int              `json:"trials_used"`
+	TrialCoveragePct float64          `json:"trial_coverage_pct"`
+	SampleTrials     []FunnelTrialRef `json:"sample_trials"`
+	CallRefs         []FunnelCallRef  `json:"call_refs,omitempty"`
+}
+
+// ToolDockFunnelSummary aggregates on-demand runtime execution telemetry from tool_trace.jsonl spans.
+type ToolDockFunnelSummary struct {
+	HasRuntimeTrace      bool                 `json:"has_runtime_trace"`
+	TotalExecutions      int                  `json:"total_executions"`
+	SucceededExecutions  int                  `json:"succeeded_executions"`
+	ErrorExecutions      int                  `json:"error_executions"`
+	TimeoutExecutions    int                  `json:"timeout_executions"`
+	SelfHealedExecutions int                  `json:"self_healed_executions"`
+	ErrorRatePct         float64              `json:"error_rate_pct"`
+	TimeoutRatePct       float64              `json:"timeout_rate_pct"`
+	TotalDurationMS      int64                `json:"total_duration_ms"`
+	TotalColdStartMS     int64                `json:"total_cold_start_ms"`
+	UniquePods           int                  `json:"unique_pods"`
+	UniqueCommands       int                  `json:"unique_commands"`
+	Pods                 []ToolDockPodRow     `json:"pods"`
+	Commands             []ToolDockCommandRow `json:"commands"`
+}
+
 // FunnelResponse is returned by POST /api/v1/analytics/funnel.
 type FunnelResponse struct {
-	TotalTrials   int                 `json:"total_trials"`
-	AvailableAxes []string            `json:"available_axes"`
-	AxisValues    map[string][]string `json:"axis_values"`
-	GroupBy       string              `json:"group_by"`
-	ToolFunnel    ToolFunnelSummary   `json:"tool_funnel"`
-	NetFunnel     NetFunnelSummary    `json:"net_funnel"`
-	ByGroup       []FunnelGroupRow    `json:"by_group"`
+	TotalTrials    int                    `json:"total_trials"`
+	AvailableAxes  []string               `json:"available_axes"`
+	AxisValues     map[string][]string    `json:"axis_values"`
+	GroupBy        string                 `json:"group_by"`
+	ToolFunnel     ToolFunnelSummary      `json:"tool_funnel"`
+	ShellFunnel    *ShellFunnelSummary    `json:"shell_funnel,omitempty"`
+	ToolDockFunnel *ToolDockFunnelSummary `json:"tooldock_funnel,omitempty"`
+	NetFunnel      NetFunnelSummary       `json:"net_funnel"`
+	ByGroup        []FunnelGroupRow       `json:"by_group"`
+}
+
+type shellCmdAgg struct {
+	command     string
+	baseCommand string
+	isGlue      bool
+	occurrences int
+	shellCalls  int
+	shellErrors int
+	trialsUsed  map[string]bool
+	trialHits   map[string]*FunnelTrialRef
+	callRefs    []FunnelCallRef
+}
+
+type tdPodAgg struct {
+	pod         string
+	executions  int
+	errors      int
+	timeouts    int
+	totalMS     int64
+	coldStartMS int64
+	durations   []int64
+	cmdCounts   map[string]int
+}
+
+type tdCmdAgg struct {
+	name        string
+	pod         string
+	cmd         string
+	executions  int
+	errors      int
+	timeouts    int
+	selfHealed  int
+	totalMS     int64
+	coldStartMS int64
+	durations   []int64
+	trialsUsed  map[string]bool
+	trialHits   map[string]*FunnelTrialRef
+	callRefs    []FunnelCallRef
 }
 
 type toolAgg struct {
@@ -332,6 +452,171 @@ func ComputeFunnel(records []*ir.TrialRecord, req FunnelRequest) *FunnelResponse
 	var totalNetDurMS int64
 	var totalNetBytes int64
 
+	// Layer 1: Universal Shell AST aggregator
+	shellCmdsMap := map[string]*shellCmdAgg{}
+	getShellCmd := func(sc ExtractedShellCmd) *shellCmdAgg {
+		sa, ok := shellCmdsMap[sc.Command]
+		if !ok {
+			sa = &shellCmdAgg{
+				command:     sc.Command,
+				baseCommand: sc.BaseCommand,
+				isGlue:      sc.IsGlue,
+				trialsUsed:  map[string]bool{},
+				trialHits:   map[string]*FunnelTrialRef{},
+			}
+			shellCmdsMap[sc.Command] = sa
+		}
+		return sa
+	}
+	totalShellCalls := 0
+	totalSubcommands := 0
+	glueSubcommands := 0
+	parseFallbackCalls := 0
+
+	// Layer 2: On-demand ToolDock runtime execution aggregator (real !Synthetic tool_trace spans only)
+	tdPodsMap := map[string]*tdPodAgg{}
+	getTDPod := func(pod string) *tdPodAgg {
+		p, ok := tdPodsMap[pod]
+		if !ok {
+			p = &tdPodAgg{
+				pod:       pod,
+				cmdCounts: map[string]int{},
+			}
+			tdPodsMap[pod] = p
+		}
+		return p
+	}
+	tdCmdsMap := map[string]*tdCmdAgg{}
+	getTDCmd := func(name, pod, cmd string) *tdCmdAgg {
+		c, ok := tdCmdsMap[name]
+		if !ok {
+			c = &tdCmdAgg{
+				name:       name,
+				pod:        pod,
+				cmd:        cmd,
+				trialsUsed: map[string]bool{},
+				trialHits:  map[string]*FunnelTrialRef{},
+			}
+			tdCmdsMap[name] = c
+		}
+		return c
+	}
+	tdTotalExecutions := 0
+	tdErrorExecutions := 0
+	tdTimeoutExecutions := 0
+	tdSelfHealedExecutions := 0
+	var tdTotalDurationMS int64
+	var tdTotalColdStartMS int64
+
+	recordToolDockExec := func(
+		tid string,
+		sum ir.TrialSummary,
+		convID string,
+		msgRef string,
+		turn int,
+		seq int64,
+		pod string,
+		cmd string,
+		durationMS int64,
+		coldStartMS int64,
+		timedOut bool,
+		selfHealed bool,
+		exitCode *int,
+		preview string,
+		collectCallRefs bool,
+	) {
+		pod = strings.TrimSpace(pod)
+		cmd = strings.TrimSpace(cmd)
+		name := cmd
+		if pod != "" && cmd != "" {
+			name = pod + ":" + cmd
+		} else if name == "" && pod != "" {
+			name = pod
+		}
+		if name == "" {
+			name = "unknown"
+		}
+		if cmd == "" {
+			cmd = name
+		}
+
+		isTimeout := timedOut || (exitCode != nil && *exitCode == 124)
+		isErr := isTimeout || (exitCode != nil && *exitCode != 0)
+
+		tdTotalExecutions++
+		if isErr {
+			tdErrorExecutions++
+		}
+		if isTimeout {
+			tdTimeoutExecutions++
+		}
+		if selfHealed {
+			tdSelfHealedExecutions++
+		}
+		tdTotalDurationMS += durationMS
+		tdTotalColdStartMS += coldStartMS
+
+		ca := getTDCmd(name, pod, cmd)
+		ca.executions++
+		if isErr {
+			ca.errors++
+		}
+		if isTimeout {
+			ca.timeouts++
+		}
+		if selfHealed {
+			ca.selfHealed++
+		}
+		ca.totalMS += durationMS
+		ca.coldStartMS += coldStartMS
+		if durationMS > 0 {
+			ca.durations = append(ca.durations, durationMS)
+		}
+		ca.trialsUsed[tid] = true
+		ref := ca.trialHits[tid]
+		if ref == nil {
+			ref = &FunnelTrialRef{
+				TrialID:       tid,
+				Name:          sum.Name,
+				DisplayStatus: sum.DisplayStatus,
+			}
+			ca.trialHits[tid] = ref
+		}
+		ref.Count++
+		if isErr {
+			ref.Errors++
+		}
+		if collectCallRefs {
+			ca.callRefs = append(ca.callRefs, FunnelCallRef{
+				ConvID:     convID,
+				MsgRef:     msgRef,
+				Turn:       turn,
+				Seq:        seq,
+				DurationMS: durationMS,
+				IsError:    isErr,
+				ExitCode:   exitCode,
+				Preview:    preview,
+			})
+		}
+
+		if pod != "" {
+			pa := getTDPod(pod)
+			pa.executions++
+			if isErr {
+				pa.errors++
+			}
+			if isTimeout {
+				pa.timeouts++
+			}
+			pa.totalMS += durationMS
+			pa.coldStartMS += coldStartMS
+			if durationMS > 0 {
+				pa.durations = append(pa.durations, durationMS)
+			}
+			pa.cmdCounts[cmd]++
+		}
+	}
+
 	for _, rec := range scoped {
 		sum := rec.IR.Summary
 		tid := sum.ID
@@ -388,17 +673,16 @@ func ComputeFunnel(records []*ir.TrialRecord, req FunnelRequest) *FunnelResponse
 			}
 		}
 
-		// 3. Scan LinkedSpans (and LLM tool_use blocks when in single-trial mode) for P95, self-heals, call refs, and NetDock spans.
+		// 3. Scan LinkedSpans and LLM tool_use blocks for P95, self-heals, Shell AST breakdown,
+		// ToolDock runtime telemetry, call refs, and NetDock spans.
 		collectCallRefs := len(scoped) == 1
 		callIDError := map[string]bool{}
-		if collectCallRefs {
-			for _, conv := range rec.IR.Conversations {
-				for _, seg := range conv.Segments {
-					for _, msg := range seg.Messages {
-						for _, b := range msg.Blocks {
-							if b.Type == "tool_result" && b.ToolCallID != "" && b.IsError {
-								callIDError[b.ToolCallID] = true
-							}
+		for _, conv := range rec.IR.Conversations {
+			for _, seg := range conv.Segments {
+				for _, msg := range seg.Messages {
+					for _, b := range msg.Blocks {
+						if b.Type == "tool_result" && b.ToolCallID != "" && b.IsError {
+							callIDError[b.ToolCallID] = true
 						}
 					}
 				}
@@ -406,27 +690,78 @@ func ComputeFunnel(records []*ir.TrialRecord, req FunnelRequest) *FunnelResponse
 		}
 
 		netSpansSeen := 0
+		tdSpansSeen := 0
 		for _, conv := range rec.IR.Conversations {
 			for _, seg := range conv.Segments {
 				for _, msg := range seg.Messages {
-					if collectCallRefs {
-						for _, b := range msg.Blocks {
-							if b.Type != "tool_use" {
-								continue
-							}
-							tName := strings.TrimSpace(b.ToolName)
-							if tName == "" {
-								continue
-							}
+					for _, b := range msg.Blocks {
+						if b.Type != "tool_use" {
+							continue
+						}
+						tName := strings.TrimSpace(b.ToolName)
+						if tName == "" {
+							continue
+						}
+						isErr := callIDError[b.ToolCallID]
+						if collectCallRefs {
 							if ta, ok := toolsMap[tName]; ok {
 								ta.llmCallRefs = append(ta.llmCallRefs, FunnelCallRef{
 									ConvID:  conv.ID,
 									MsgRef:  msg.Ref,
 									Turn:    msg.Turn,
 									Seq:     msg.Seq,
-									IsError: callIDError[b.ToolCallID],
+									IsError: isErr,
 									Preview: previewToolInput(b.ToolInput, b.ToolInputRaw),
 								})
+							}
+						}
+						if IsShellToolName(tName) {
+							totalShellCalls++
+							cmdStr := ExtractShellCommand(b.ToolInput, b.ToolInputRaw)
+							if cmdStr != "" {
+								parsed := ParseShellCommands(cmdStr)
+								if parsed.UsedFallback {
+									parseFallbackCalls++
+								}
+								preview := truncatePreview(cmdStr, 120)
+								seenInCall := map[string]bool{}
+								for _, sc := range parsed.Commands {
+									totalSubcommands++
+									if sc.IsGlue {
+										glueSubcommands++
+									}
+									sa := getShellCmd(sc)
+									sa.occurrences++
+									sa.trialsUsed[tid] = true
+									ref := sa.trialHits[tid]
+									if ref == nil {
+										ref = &FunnelTrialRef{
+											TrialID:       tid,
+											Name:          sum.Name,
+											DisplayStatus: sum.DisplayStatus,
+										}
+										sa.trialHits[tid] = ref
+									}
+									ref.Count++
+									if !seenInCall[sc.Command] {
+										seenInCall[sc.Command] = true
+										sa.shellCalls++
+										if isErr {
+											sa.shellErrors++
+											ref.Errors++
+										}
+										if collectCallRefs {
+											sa.callRefs = append(sa.callRefs, FunnelCallRef{
+												ConvID:  conv.ID,
+												MsgRef:  msg.Ref,
+												Turn:    msg.Turn,
+												Seq:     msg.Seq,
+												IsError: isErr,
+												Preview: preview,
+											})
+										}
+									}
+								}
 							}
 						}
 					}
@@ -460,6 +795,15 @@ func ComputeFunnel(records []*ir.TrialRecord, req FunnelRequest) *FunnelResponse
 										})
 									}
 								}
+							}
+							if isRuntimeToolDockSpan(sum.Format, sp) {
+								tdSpansSeen++
+								recordToolDockExec(
+									tid, sum, conv.ID, msg.Ref, msg.Turn, sp.Seq,
+									sp.Pod, sp.Cmd, sp.DurationMS, sp.ColdStartMS,
+									sp.TimedOut, sp.SelfHealed, sp.ExitCode,
+									previewSpanCmd(sp), collectCallRefs,
+								)
 							}
 						case "net":
 							netSpansSeen++
@@ -539,6 +883,29 @@ func ComputeFunnel(records []*ir.TrialRecord, req FunnelRequest) *FunnelResponse
 						}
 					}
 				}
+			}
+		}
+
+		// Fallback to RawSpans real tool_trace events if LinkedSpans didn't capture them.
+		if tdSpansSeen == 0 {
+			for _, ev := range rec.RawSpans {
+				if ev.Stream != "tool" || ev.IsEstimated {
+					continue
+				}
+				if ev.Pod == "" && ev.ColdStartMS == 0 && sum.Format != ir.FormatPrismBenchV1 {
+					continue
+				}
+				tdSpansSeen++
+				preview := truncatePreview(ev.Label, 110)
+				if preview == "" {
+					preview = truncatePreview(ev.Cmd, 110)
+				}
+				recordToolDockExec(
+					tid, sum, ev.ConvID, ev.MsgRef, ev.Turn, ev.Seq,
+					ev.Pod, ev.Cmd, ev.DurationMS, ev.ColdStartMS,
+					ev.TimedOut, false, ev.ExitCode,
+					preview, collectCallRefs,
+				)
 			}
 		}
 
@@ -849,14 +1216,156 @@ func ComputeFunnel(records []*ir.TrialRecord, req FunnelRequest) *FunnelResponse
 		return byGroup[i].Label < byGroup[j].Label
 	})
 
+	// Assemble Layer 1: ShellFunnelSummary (universal AST breakdown)
+	var shellSummary *ShellFunnelSummary
+	if totalShellCalls > 0 {
+		sRows := make([]ShellCommandRow, 0, len(shellCmdsMap))
+		uniqueDomain := 0
+		for _, sa := range shellCmdsMap {
+			if !sa.isGlue {
+				uniqueDomain++
+			}
+			covPct := 0.0
+			if nTrials > 0 {
+				covPct = roundTo(float64(len(sa.trialsUsed))/float64(nTrials)*100, 1)
+			}
+			sRows = append(sRows, ShellCommandRow{
+				Command:          sa.command,
+				BaseCommand:      sa.baseCommand,
+				IsGlue:           sa.isGlue,
+				Occurrences:      sa.occurrences,
+				ShellCalls:       sa.shellCalls,
+				ShellErrors:      sa.shellErrors,
+				ErrorRatePct:     roundTo(pct(sa.shellErrors, sa.shellCalls), 1),
+				TrialsUsed:       len(sa.trialsUsed),
+				TrialCoveragePct: covPct,
+				SampleTrials:     topTrialRefs(sa.trialHits, 5),
+				CallRefs:         sa.callRefs,
+			})
+		}
+		sort.Slice(sRows, func(i, j int) bool {
+			if sRows[i].Occurrences != sRows[j].Occurrences {
+				return sRows[i].Occurrences > sRows[j].Occurrences
+			}
+			if sRows[i].ShellCalls != sRows[j].ShellCalls {
+				return sRows[i].ShellCalls > sRows[j].ShellCalls
+			}
+			return sRows[i].Command < sRows[j].Command
+		})
+		shellSummary = &ShellFunnelSummary{
+			TotalShellCalls:      totalShellCalls,
+			TotalSubcommands:     totalSubcommands,
+			UniqueCommands:       len(shellCmdsMap),
+			UniqueDomainCommands: uniqueDomain,
+			GlueSubcommands:      glueSubcommands,
+			ParseFallbackCalls:   parseFallbackCalls,
+			Commands:             sRows,
+		}
+	}
+
+	// Assemble Layer 2: ToolDockFunnelSummary (activated ONLY when real runtime tool_trace spans exist)
+	var toolDockSummary *ToolDockFunnelSummary
+	if tdTotalExecutions > 0 {
+		podRows := make([]ToolDockPodRow, 0, len(tdPodsMap))
+		for _, pa := range tdPodsMap {
+			avgMS := 0.0
+			if pa.executions > 0 {
+				avgMS = roundTo(float64(pa.totalMS)/float64(pa.executions), 1)
+			}
+			p95 := percentileInt64(pa.durations, 0.95)
+			if p95 == 0 && avgMS > 0 {
+				p95 = int64(math.Round(avgMS))
+			}
+			podRows = append(podRows, ToolDockPodRow{
+				Pod:          pa.pod,
+				Executions:   pa.executions,
+				Errors:       pa.errors,
+				Timeouts:     pa.timeouts,
+				ErrorRatePct: roundTo(pct(pa.errors, pa.executions), 1),
+				TotalMS:      pa.totalMS,
+				AvgMS:        avgMS,
+				P95MS:        p95,
+				ColdStartMS:  pa.coldStartMS,
+				TopCommands:  topMapKeys(pa.cmdCounts, 4),
+			})
+		}
+		sort.Slice(podRows, func(i, j int) bool {
+			if podRows[i].Executions != podRows[j].Executions {
+				return podRows[i].Executions > podRows[j].Executions
+			}
+			return podRows[i].Pod < podRows[j].Pod
+		})
+
+		cmdRows := make([]ToolDockCommandRow, 0, len(tdCmdsMap))
+		for _, ca := range tdCmdsMap {
+			succeeded := maxInt(0, ca.executions-ca.errors)
+			avgMS := 0.0
+			if ca.executions > 0 {
+				avgMS = roundTo(float64(ca.totalMS)/float64(ca.executions), 1)
+			}
+			p95 := percentileInt64(ca.durations, 0.95)
+			if p95 == 0 && avgMS > 0 {
+				p95 = int64(math.Round(avgMS))
+			}
+			covPct := 0.0
+			if nTrials > 0 {
+				covPct = roundTo(float64(len(ca.trialsUsed))/float64(nTrials)*100, 1)
+			}
+			cmdRows = append(cmdRows, ToolDockCommandRow{
+				Name:             ca.name,
+				Pod:              ca.pod,
+				Cmd:              ca.cmd,
+				Executions:       ca.executions,
+				Succeeded:        succeeded,
+				Errors:           ca.errors,
+				Timeouts:         ca.timeouts,
+				SelfHealed:       ca.selfHealed,
+				ErrorRatePct:     roundTo(pct(ca.errors, ca.executions), 1),
+				TotalMS:          ca.totalMS,
+				AvgMS:            avgMS,
+				P95MS:            p95,
+				ColdStartMS:      ca.coldStartMS,
+				TrialsUsed:       len(ca.trialsUsed),
+				TrialCoveragePct: covPct,
+				SampleTrials:     topTrialRefs(ca.trialHits, 5),
+				CallRefs:         ca.callRefs,
+			})
+		}
+		sort.Slice(cmdRows, func(i, j int) bool {
+			if cmdRows[i].Executions != cmdRows[j].Executions {
+				return cmdRows[i].Executions > cmdRows[j].Executions
+			}
+			return cmdRows[i].Name < cmdRows[j].Name
+		})
+
+		toolDockSummary = &ToolDockFunnelSummary{
+			HasRuntimeTrace:      true,
+			TotalExecutions:      tdTotalExecutions,
+			SucceededExecutions:  maxInt(0, tdTotalExecutions-tdErrorExecutions),
+			ErrorExecutions:      tdErrorExecutions,
+			TimeoutExecutions:    tdTimeoutExecutions,
+			SelfHealedExecutions: tdSelfHealedExecutions,
+			ErrorRatePct:         roundTo(pct(tdErrorExecutions, tdTotalExecutions), 1),
+			TimeoutRatePct:       roundTo(pct(tdTimeoutExecutions, tdTotalExecutions), 1),
+			TotalDurationMS:      tdTotalDurationMS,
+			TotalColdStartMS:     tdTotalColdStartMS,
+			UniquePods:           len(tdPodsMap),
+			UniqueCommands:       len(tdCmdsMap),
+			Pods:                 podRows,
+			Commands:             cmdRows,
+		}
+	}
+
 	return &FunnelResponse{
-		TotalTrials:   nTrials,
-		AvailableAxes: availableAxes,
-		AxisValues:    axisValues,
-		GroupBy:       groupBy,
-		ToolFunnel:    toolSummary,
-		NetFunnel:     netSummary,
-		ByGroup:       byGroup,
+		TotalTrials:    nTrials,
+		AvailableAxes:  availableAxes,
+		AxisValues:     axisValues,
+		GroupBy:        groupBy,
+		ToolFunnel:     toolSummary,
+		ShellFunnel:    shellSummary,
+		ToolDockFunnel: toolDockSummary,
+		NetFunnel:      netSummary,
+		ByGroup:        byGroup,
 	}
 }
 
@@ -963,6 +1472,18 @@ func previewToolInput(input any, raw string) string {
 		}
 	}
 	return truncatePreview(raw, 110)
+}
+
+// isRuntimeToolDockSpan distinguishes real ToolDock runtime trace spans (tool_trace.jsonl)
+// from adapter-extracted wall-clock duration spans (e.g., Codex/AGY local tool timing).
+func isRuntimeToolDockSpan(format ir.FormatKind, sp ir.LinkedSpan) bool {
+	if sp.Synthetic || sp.Stream != "tool" {
+		return false
+	}
+	if sp.Pod != "" || sp.ColdStartMS > 0 || sp.SelfHealed {
+		return true
+	}
+	return format == ir.FormatPrismBenchV1
 }
 
 func previewSpanCmd(sp ir.LinkedSpan) string {

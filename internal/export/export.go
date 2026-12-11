@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prismtraj/prismtraj/internal/analytics"
 	"github.com/prismtraj/prismtraj/internal/ir"
 	"github.com/prismtraj/prismtraj/internal/replay"
 	"github.com/prismtraj/prismtraj/internal/timeline"
@@ -166,15 +167,34 @@ type DiagnosticRow struct {
 	TriggerValue string `json:"trigger_value,omitempty"`
 }
 
-// Tables holds all 6 normalized analytical tables ready for JSONL, CSV, or ZIP export.
+// ShellCommandRow captures one normalized AST-extracted shell command occurrence.
+type ShellCommandRow struct {
+	TrialID     string `json:"trial_id"`
+	DatasetID   string `json:"dataset_id"`
+	TaskID      string `json:"task_id"`
+	ConvID      string `json:"conv_id"`
+	MsgRef      string `json:"msg_ref"`
+	Turn        int    `json:"turn,omitempty"`
+	Seq         int64  `json:"seq,omitempty"`
+	TS          string `json:"ts,omitempty"`
+	ShellTool   string `json:"shell_tool"`
+	Command     string `json:"command"`
+	BaseCommand string `json:"base_command"`
+	IsGlue      bool   `json:"is_glue"`
+	IsError     bool   `json:"is_error"`
+	Preview     string `json:"preview,omitempty"`
+}
+
+// Tables holds all 7 normalized analytical tables ready for JSONL, CSV, or ZIP export.
 type Tables struct {
-	Trials      []TrialRow
-	Turns       []TurnRow
-	ToolCalls   []ToolCallRow
-	NetRequests []NetRequestRow
-	FileChanges []FileChangeRow
-	Diagnostics []DiagnosticRow
-	AxisColumns []string // sorted distinct axis keys across Trials (for CSV expansion)
+	Trials        []TrialRow
+	Turns         []TurnRow
+	ToolCalls     []ToolCallRow
+	ShellCommands []ShellCommandRow
+	NetRequests   []NetRequestRow
+	FileChanges   []FileChangeRow
+	Diagnostics   []DiagnosticRow
+	AxisColumns   []string // sorted distinct axis keys across Trials (for CSV expansion)
 }
 
 // ExportManifest describes the exported bundle so agents/scripts can discover schemas immediately.
@@ -195,12 +215,13 @@ func BuildTables(
 	changes map[string]*replay.ChangesReport,
 ) *Tables {
 	t := &Tables{
-		Trials:      make([]TrialRow, 0, len(records)),
-		Turns:       []TurnRow{},
-		ToolCalls:   []ToolCallRow{},
-		NetRequests: []NetRequestRow{},
-		FileChanges: []FileChangeRow{},
-		Diagnostics: []DiagnosticRow{},
+		Trials:        make([]TrialRow, 0, len(records)),
+		Turns:         []TurnRow{},
+		ToolCalls:     []ToolCallRow{},
+		ShellCommands: []ShellCommandRow{},
+		NetRequests:   []NetRequestRow{},
+		FileChanges:   []FileChangeRow{},
+		Diagnostics:   []DiagnosticRow{},
 	}
 
 	axisSet := map[string]bool{}
@@ -350,6 +371,7 @@ func BuildTables(
 						if b.Type != "tool_use" {
 							continue
 						}
+						isErr := callIDErr[b.ToolCallID]
 						t.ToolCalls = append(t.ToolCalls, ToolCallRow{
 							TrialID:   sum.ID,
 							DatasetID: sum.DatasetID,
@@ -361,9 +383,34 @@ func BuildTables(
 							TS:        msgTS,
 							Source:    "llm_tool_use",
 							ToolName:  b.ToolName,
-							IsError:   callIDErr[b.ToolCallID],
+							IsError:   isErr,
 							Preview:   compactToolPreview(b.ToolInput, b.ToolInputRaw),
 						})
+						if analytics.IsShellToolName(b.ToolName) {
+							cmdStr := analytics.ExtractShellCommand(b.ToolInput, b.ToolInputRaw)
+							if cmdStr != "" {
+								parsed := analytics.ParseShellCommands(cmdStr)
+								preview := truncateRunes(cmdStr, 140)
+								for _, sc := range parsed.Commands {
+									t.ShellCommands = append(t.ShellCommands, ShellCommandRow{
+										TrialID:     sum.ID,
+										DatasetID:   sum.DatasetID,
+										TaskID:      sum.TaskID,
+										ConvID:      conv.ID,
+										MsgRef:      msg.Ref,
+										Turn:        msg.Turn,
+										Seq:         msg.Seq,
+										TS:          msgTS,
+										ShellTool:   b.ToolName,
+										Command:     sc.Command,
+										BaseCommand: sc.BaseCommand,
+										IsGlue:      sc.IsGlue,
+										IsError:     isErr,
+										Preview:     preview,
+									})
+								}
+							}
+						}
 					}
 					for _, sp := range msg.LinkedSpans {
 						spTS := msgTS
@@ -533,6 +580,9 @@ func (t *Tables) WriteDirectory(outDir, format string) (*ExportManifest, error) 
 		if err := writeFile("tool_calls.csv", t.WriteToolCallsCSV); err != nil {
 			return nil, err
 		}
+		if err := writeFile("shell_commands.csv", t.WriteShellCommandsCSV); err != nil {
+			return nil, err
+		}
 		if err := writeFile("net_requests.csv", t.WriteNetRequestsCSV); err != nil {
 			return nil, err
 		}
@@ -553,6 +603,9 @@ func (t *Tables) WriteDirectory(outDir, format string) (*ExportManifest, error) 
 			return nil, err
 		}
 		if err := writeFile("tool_calls.jsonl", func(w io.Writer) error { return writeJSONL(w, t.ToolCalls) }); err != nil {
+			return nil, err
+		}
+		if err := writeFile("shell_commands.jsonl", func(w io.Writer) error { return writeJSONL(w, t.ShellCommands) }); err != nil {
 			return nil, err
 		}
 		if err := writeFile("net_requests.jsonl", func(w io.Writer) error { return writeJSONL(w, t.NetRequests) }); err != nil {
@@ -577,7 +630,7 @@ func (t *Tables) WriteDirectory(outDir, format string) (*ExportManifest, error) 
 	return manifest, nil
 }
 
-// WriteZip streams a complete analysis bundle (.zip) containing manifest.json, trials.csv, and all 6 .jsonl tables.
+// WriteZip streams a complete analysis bundle (.zip) containing manifest.json, trials.csv, and all 7 .jsonl tables.
 func (t *Tables) WriteZip(w io.Writer) error {
 	zw := zip.NewWriter(w)
 	add := func(name string, fn func(w io.Writer) error) error {
@@ -594,6 +647,7 @@ func (t *Tables) WriteZip(w io.Writer) error {
 		"trials.jsonl",
 		"turns.jsonl",
 		"tool_calls.jsonl",
+		"shell_commands.jsonl",
 		"net_requests.jsonl",
 		"file_changes.jsonl",
 		"diagnostics.jsonl",
@@ -619,6 +673,9 @@ func (t *Tables) WriteZip(w io.Writer) error {
 	if err := add("tool_calls.jsonl", func(w io.Writer) error { return writeJSONL(w, t.ToolCalls) }); err != nil {
 		return err
 	}
+	if err := add("shell_commands.jsonl", func(w io.Writer) error { return writeJSONL(w, t.ShellCommands) }); err != nil {
+		return err
+	}
 	if err := add("net_requests.jsonl", func(w io.Writer) error { return writeJSONL(w, t.NetRequests) }); err != nil {
 		return err
 	}
@@ -631,7 +688,7 @@ func (t *Tables) WriteZip(w io.Writer) error {
 	return zw.Close()
 }
 
-// WriteSingleTable writes one named table ("trials", "turns", "tool_calls", "net_requests", "file_changes", "diagnostics")
+// WriteSingleTable writes one named table ("trials", "turns", "tool_calls", "shell_commands", "net_requests", "file_changes", "diagnostics")
 // in either "jsonl" or "csv" format.
 func (t *Tables) WriteSingleTable(w io.Writer, table, format string) error {
 	table = strings.ToLower(strings.TrimSpace(table))
@@ -655,6 +712,11 @@ func (t *Tables) WriteSingleTable(w io.Writer, table, format string) error {
 			return t.WriteToolCallsCSV(w)
 		}
 		return writeJSONL(w, t.ToolCalls)
+	case "shell_commands":
+		if format == "csv" {
+			return t.WriteShellCommandsCSV(w)
+		}
+		return writeJSONL(w, t.ShellCommands)
 	case "net_requests":
 		if format == "csv" {
 			return t.WriteNetRequestsCSV(w)
@@ -671,7 +733,7 @@ func (t *Tables) WriteSingleTable(w io.Writer, table, format string) error {
 		}
 		return writeJSONL(w, t.Diagnostics)
 	default:
-		return fmt.Errorf("unknown table %q (supported: trials, turns, tool_calls, net_requests, file_changes, diagnostics)", table)
+		return fmt.Errorf("unknown table %q (supported: trials, turns, tool_calls, shell_commands, net_requests, file_changes, diagnostics)", table)
 	}
 }
 
@@ -682,12 +744,13 @@ func (t *Tables) makeManifest(format string, files []string) *ExportManifest {
 		Format:        format,
 		AxisColumns:   t.AxisColumns,
 		RowCounts: map[string]int{
-			"trials":       len(t.Trials),
-			"turns":        len(t.Turns),
-			"tool_calls":   len(t.ToolCalls),
-			"net_requests": len(t.NetRequests),
-			"file_changes": len(t.FileChanges),
-			"diagnostics":  len(t.Diagnostics),
+			"trials":         len(t.Trials),
+			"turns":          len(t.Turns),
+			"tool_calls":     len(t.ToolCalls),
+			"shell_commands": len(t.ShellCommands),
+			"net_requests":   len(t.NetRequests),
+			"file_changes":   len(t.FileChanges),
+			"diagnostics":    len(t.Diagnostics),
 		},
 		Files: files,
 	}
@@ -801,6 +864,27 @@ func (t *Tables) WriteToolCallsCSV(w io.Writer) error {
 			strconv.FormatInt(r.DurationMS, 10), strconv.FormatInt(r.ColdStartMS, 10),
 			strconv.FormatBool(r.IsEstimated), strconv.FormatBool(r.IsError),
 			strconv.FormatBool(r.TimedOut), strconv.FormatBool(r.SelfHealed), ec, r.Preview,
+		}); err != nil {
+			return err
+		}
+	}
+	cw.Flush()
+	return cw.Error()
+}
+
+func (t *Tables) WriteShellCommandsCSV(w io.Writer) error {
+	cw := csv.NewWriter(w)
+	if err := cw.Write([]string{
+		"trial_id", "dataset_id", "task_id", "conv_id", "msg_ref", "turn", "seq", "ts",
+		"shell_tool", "command", "base_command", "is_glue", "is_error", "preview",
+	}); err != nil {
+		return err
+	}
+	for _, r := range t.ShellCommands {
+		if err := cw.Write([]string{
+			r.TrialID, r.DatasetID, r.TaskID, r.ConvID, r.MsgRef, strconv.Itoa(r.Turn),
+			strconv.FormatInt(r.Seq, 10), r.TS, r.ShellTool, r.Command, r.BaseCommand,
+			strconv.FormatBool(r.IsGlue), strconv.FormatBool(r.IsError), r.Preview,
 		}); err != nil {
 			return err
 		}

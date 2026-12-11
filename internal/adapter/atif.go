@@ -24,6 +24,7 @@ func parseATIFFile(path, datasetID, jobID string) (*ir.TrialRecord, error) {
 		return nil, fmt.Errorf("parse ATIF %q: %w", path, err)
 	}
 
+	baseDir := filepath.Dir(path)
 	baseName := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	sessionID := firstNonEmpty(asString(doc["session_id"]), baseName)
 	model := asString(doc["model"])
@@ -50,6 +51,7 @@ func parseATIFFile(path, datasetID, jobID string) (*ir.TrialRecord, error) {
 	var firstTS, lastTS *time.Time
 	var turns, totalIn, totalOut, totalCached, toolCalls, toolErrors, netRequests int
 	var totalCost float64
+	callIDToName := map[string]string{}
 
 	steps := asSlice(doc["steps"])
 	for idx, rawStep := range steps {
@@ -89,8 +91,9 @@ func parseATIFFile(path, datasetID, jobID string) (*ir.TrialRecord, error) {
 		if reasoning := asString(sm["reasoning_content"]); reasoning != "" {
 			blocks = append(blocks, ir.ContentBlock{Type: "thinking", Text: reasoning})
 		}
-		if text := asString(sm["message"]); text != "" {
-			blocks = append(blocks, ir.ContentBlock{Type: "text", Text: text})
+		if sm["message"] != nil {
+			msgBlocks := parseATIFContentParts(sm["message"], baseDir)
+			blocks = append(blocks, msgBlocks...)
 		}
 		for _, tcRaw := range asSlice(sm["tool_calls"]) {
 			tc := asMap(tcRaw)
@@ -100,6 +103,9 @@ func parseATIFFile(path, datasetID, jobID string) (*ir.TrialRecord, error) {
 			toolCalls++
 			name := firstNonEmpty(asString(tc["function_name"]), asString(tc["name"]))
 			callID := firstNonEmpty(asString(tc["tool_call_id"]), asString(tc["id"]))
+			if callID != "" && name != "" {
+				callIDToName[callID] = name
+			}
 			var toolInput any
 			var toolInputRaw string
 			if rawArgs := asString(tc["arguments"]); rawArgs != "" {
@@ -126,12 +132,16 @@ func parseATIFFile(path, datasetID, jobID string) (*ir.TrialRecord, error) {
 					if isErr {
 						toolErrors++
 					}
+					srcCallID := asString(rm["source_call_id"])
+					resText, resImages := splitATIFObservationContent(rm["content"], baseDir)
 					blocks = append(blocks, ir.ContentBlock{
 						Type:       "tool_result",
-						ToolCallID: asString(rm["source_call_id"]),
-						Content:    extractAnyText(rm["content"]),
+						ToolCallID: srcCallID,
+						ToolName:   callIDToName[srcCallID],
+						Content:    resText,
 						IsError:    isErr,
 					})
+					blocks = append(blocks, resImages...)
 				}
 			} else {
 				content := extractAnyText(obs)
@@ -342,4 +352,140 @@ func firstNonNil(vals ...any) any {
 		}
 	}
 	return nil
+}
+
+// parseATIFContentParts handles both ATIF v1.0-v1.5 string messages and ATIF v1.6+ ContentPart[] arrays.
+func parseATIFContentParts(raw any, baseDir string) []ir.ContentBlock {
+	if s, ok := raw.(string); ok {
+		if s == "" {
+			return nil
+		}
+		return []ir.ContentBlock{{Type: "text", Text: s}}
+	}
+	arr := asSlice(raw)
+	if len(arr) == 0 {
+		return nil
+	}
+	var blocks []ir.ContentBlock
+	for _, item := range arr {
+		if s, ok := item.(string); ok {
+			if s != "" {
+				blocks = append(blocks, ir.ContentBlock{Type: "text", Text: s})
+			}
+			continue
+		}
+		m := asMap(item)
+		if m == nil {
+			continue
+		}
+		switch strings.ToLower(asString(m["type"])) {
+		case "text":
+			if t := asString(m["text"]); t != "" {
+				blocks = append(blocks, ir.ContentBlock{Type: "text", Text: t})
+			}
+		case "image", "image_url", "input_image":
+			if img, ok := parseATIFImagePart(m, baseDir); ok {
+				blocks = append(blocks, img)
+			}
+		default:
+			if t := asString(m["text"]); t != "" {
+				blocks = append(blocks, ir.ContentBlock{Type: "text", Text: t})
+			}
+		}
+	}
+	return blocks
+}
+
+func splitATIFObservationContent(raw any, baseDir string) (string, []ir.ContentBlock) {
+	if arr := asSlice(raw); len(arr) > 0 {
+		parts := parseATIFContentParts(arr, baseDir)
+		var texts []string
+		var images []ir.ContentBlock
+		for _, b := range parts {
+			switch b.Type {
+			case "text":
+				if b.Text != "" {
+					texts = append(texts, b.Text)
+				}
+			case "image_ref":
+				images = append(images, b)
+			}
+		}
+		return strings.Join(texts, "\n"), images
+	}
+	return extractAnyText(raw), nil
+}
+
+func parseATIFImagePart(m map[string]any, baseDir string) (ir.ContentBlock, bool) {
+	src := asMap(m["source"])
+	mediaType := firstNonEmpty(asString(m["media_type"]), asString(m["mime_type"]))
+	refPath := asString(m["path"])
+	rawURL := asString(m["url"])
+	dataStr := asString(m["data"])
+	if uObj := asMap(m["image_url"]); uObj != nil && rawURL == "" {
+		rawURL = asString(uObj["url"])
+	} else if uStr, ok := m["image_url"].(string); ok && rawURL == "" {
+		rawURL = uStr
+	}
+
+	if src != nil {
+		if mt := firstNonEmpty(asString(src["media_type"]), asString(src["mime_type"])); mt != "" {
+			mediaType = mt
+		}
+		if p := asString(src["path"]); p != "" {
+			refPath = p
+		}
+		if u := asString(src["url"]); u != "" {
+			rawURL = u
+		}
+		if d := asString(src["data"]); d != "" {
+			dataStr = d
+		}
+	}
+
+	var dataBytes int64
+	finalURL := rawURL
+
+	if dataStr != "" && finalURL == "" {
+		if mediaType == "" {
+			mediaType = "image/png"
+		}
+		finalURL = "data:" + mediaType + ";base64," + dataStr
+		dataBytes = int64(len(dataStr) * 3 / 4)
+	} else if refPath != "" {
+		if inlined, resolvedMT, sz, ok := inlineLocalImageIfSafe(baseDir, refPath, mediaType); ok {
+			finalURL = inlined
+			mediaType = resolvedMT
+			dataBytes = sz
+		} else if finalURL == "" {
+			finalURL = refPath
+		}
+	} else if finalURL != "" {
+		if strings.HasPrefix(finalURL, "data:") {
+			dm, db := parseDataURLMeta(finalURL)
+			if mediaType == "" {
+				mediaType = dm
+			}
+			dataBytes = db
+		} else if !strings.HasPrefix(finalURL, "http://") && !strings.HasPrefix(finalURL, "https://") {
+			if inlined, resolvedMT, sz, ok := inlineLocalImageIfSafe(baseDir, finalURL, mediaType); ok {
+				finalURL = inlined
+				mediaType = resolvedMT
+				dataBytes = sz
+			}
+		}
+	}
+
+	if finalURL == "" && mediaType == "" {
+		return ir.ContentBlock{}, false
+	}
+	if mediaType == "" {
+		mediaType = inferImageMediaType(firstNonEmpty(refPath, finalURL))
+	}
+	return ir.ContentBlock{
+		Type:      "image_ref",
+		MediaType: mediaType,
+		URL:       finalURL,
+		DataBytes: dataBytes,
+	}, true
 }

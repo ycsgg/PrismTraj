@@ -429,11 +429,11 @@ func BuildChangesReport(rec *ir.TrialRecord) *ChangesReport {
 			res := resultsByCallID[b.ToolCallID]
 
 			switch norm {
-			case "read", "read_file":
-				p := strField(inp, "file_path", "path", "file")
+			case "read", "read_file", "view_file":
+				p := strField(inp, "file_path", "path", "file", "Path", "AbsolutePath")
 				if p != "" {
 					// Only seed full baseline if no partial offset/limit was requested.
-					isPartialRead := intField(inp, "offset", "start_line") > 1 || intField(inp, "limit", "end_line") > 0
+					isPartialRead := intField(inp, "offset", "start_line", "StartLine") > 1 || intField(inp, "limit", "end_line", "EndLine") > 0
 					content := res.content
 					if isPartialRead {
 						content = ""
@@ -441,32 +441,50 @@ func BuildChangesReport(rec *ir.TrialRecord) *ChangesReport {
 					seedRead(msg, b.ToolName, p, "/workspace", content, res.isError, "declared")
 				}
 
-			case "write", "write_file":
-				p := strField(inp, "file_path", "path", "file")
-				content := strField(inp, "content", "text", "code")
+			case "write", "write_file", "write_to_file":
+				p := strField(inp, "file_path", "path", "file", "Path", "TargetFile")
+				content := strField(inp, "content", "text", "code", "Content", "CodeContent")
 				if p != "" {
 					applyWrite(msg, b.ToolName, p, "/workspace", content, "declared", res.isError)
 				}
 
-			case "edit", "edit_file", "str_replace_editor":
-				p := strField(inp, "file_path", "path", "file")
-				oldStr := strField(inp, "old_string", "old_text", "old_str", "target")
-				newStr := strField(inp, "new_string", "new_text", "new_str", "replacement")
-				replaceAll, _ := inp["replace_all"].(bool)
-				if p != "" && (oldStr != "" || newStr != "") {
-					applyEdit(msg, b.ToolName, p, "/workspace", oldStr, newStr, replaceAll, "declared", res.isError)
-				}
-
-			case "multiedit", "multi_edit":
-				p := strField(inp, "file_path", "path", "file")
-				if p != "" && inp != nil {
-					if editsSlice, ok := inp["edits"].([]any); ok {
+			case "edit", "edit_file", "str_replace_editor", "replace_file_content":
+				p := strField(inp, "file_path", "path", "file", "Path", "TargetFile")
+				if p != "" {
+					// Support AGY edit_file with Edits[] array as well as single Target/Replacement.
+					if editsSlice, ok := sliceField(inp, "edits", "Edits", "ReplacementChunks"); ok && len(editsSlice) > 0 {
 						for _, rawEd := range editsSlice {
 							if ed, ok := rawEd.(map[string]any); ok {
-								oldStr := strField(ed, "old_string", "old_text", "target")
-								newStr := strField(ed, "new_string", "new_text", "replacement")
-								repAll, _ := ed["replace_all"].(bool)
-								applyEdit(msg, b.ToolName, p, "/workspace", oldStr, newStr, repAll, "declared", res.isError)
+								oldStr := strField(ed, "old_string", "old_text", "old_str", "target", "Target", "TargetContent")
+								newStr := strField(ed, "new_string", "new_text", "new_str", "replacement", "Replacement", "ReplacementContent")
+								repAll := boolField(ed, "replace_all", "AllowMultiple")
+								if oldStr != "" || newStr != "" {
+									applyEdit(msg, b.ToolName, p, "/workspace", oldStr, newStr, repAll, "declared", res.isError)
+								}
+							}
+						}
+					} else {
+						oldStr := strField(inp, "old_string", "old_text", "old_str", "target", "Target", "TargetContent")
+						newStr := strField(inp, "new_string", "new_text", "new_str", "replacement", "Replacement", "ReplacementContent")
+						replaceAll := boolField(inp, "replace_all", "AllowMultiple")
+						if oldStr != "" || newStr != "" {
+							applyEdit(msg, b.ToolName, p, "/workspace", oldStr, newStr, replaceAll, "declared", res.isError)
+						}
+					}
+				}
+
+			case "multiedit", "multi_edit", "multi_replace_file_content":
+				p := strField(inp, "file_path", "path", "file", "Path", "TargetFile")
+				if p != "" && inp != nil {
+					if editsSlice, ok := sliceField(inp, "edits", "Edits", "ReplacementChunks"); ok {
+						for _, rawEd := range editsSlice {
+							if ed, ok := rawEd.(map[string]any); ok {
+								oldStr := strField(ed, "old_string", "old_text", "old_str", "target", "Target", "TargetContent")
+								newStr := strField(ed, "new_string", "new_text", "new_str", "replacement", "Replacement", "ReplacementContent")
+								repAll := boolField(ed, "replace_all", "AllowMultiple")
+								if oldStr != "" || newStr != "" {
+									applyEdit(msg, b.ToolName, p, "/workspace", oldStr, newStr, repAll, "declared", res.isError)
+								}
 							}
 						}
 					}
@@ -482,7 +500,7 @@ func BuildChangesReport(rec *ir.TrialRecord) *ChangesReport {
 				}
 
 			case "bash", "shell", "exec_command", "execute_command", "run_command":
-				cmd := strField(inp, "command", "cmd")
+				cmd := strField(inp, "command", "cmd", "CommandLine")
 				if cmd == "" {
 					continue
 				}
@@ -682,9 +700,10 @@ func normalizeFilePath(raw, cwd string) string {
 }
 
 var (
-	reLineNumPrefix   = regexp.MustCompile(`^\s*\d+(?:→|\t)`)
+	reLineNumPrefix   = regexp.MustCompile(`^\s*\d+(?:→|\t|: )`)
 	reCodexOutput     = regexp.MustCompile(`(?s)^Chunk ID:.*?\nOutput:\n(.*)$`)
-	reShellFailedExit = regexp.MustCompile(`(?i)(?:Process exited with code|Exit code:?)\s+[1-9]\d*|Failed to find expected lines|apply_patch verification failed`)
+	reAGYReadHeader   = regexp.MustCompile(`(?s)^(?:Created At:[^\n]*\n)?(?:Completed At:[^\n]*\n)?Showing lines \d+-\d+ of \d+\n(.*)$`)
+	reShellFailedExit = regexp.MustCompile(`(?i)(?:(?:Process|Command) exited with code|Exit code:?)\s+[1-9]\d*|Failed to find expected lines|apply_patch verification failed`)
 )
 
 func isToolResultFailed(content string, isErr bool) bool {
@@ -701,6 +720,10 @@ func cleanObservedReadContent(raw string) string {
 	}
 	// Strip Codex exec_command envelope if present
 	if m := reCodexOutput.FindStringSubmatch(s); len(m) == 2 {
+		s = m[1]
+	}
+	// Strip AGY read_file timestamp + header envelope if present
+	if m := reAGYReadHeader.FindStringSubmatch(s); len(m) == 2 {
 		s = m[1]
 	}
 	// If JSON envelope (e.g. run_command {"ok": true, "stdout": "..."}), extract stdout
@@ -785,6 +808,30 @@ func intField(m map[string]any, keys ...string) int {
 		}
 	}
 	return 0
+}
+
+func boolField(m map[string]any, keys ...string) bool {
+	if m == nil {
+		return false
+	}
+	for _, k := range keys {
+		if b, ok := m[k].(bool); ok {
+			return b
+		}
+	}
+	return false
+}
+
+func sliceField(m map[string]any, keys ...string) ([]any, bool) {
+	if m == nil {
+		return nil, false
+	}
+	for _, k := range keys {
+		if s, ok := m[k].([]any); ok {
+			return s, true
+		}
+	}
+	return nil, false
 }
 
 const maxWorkspaceVerifyBytes int64 = 4 << 20 // 4 MiB max file size for workspace verification

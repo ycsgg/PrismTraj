@@ -13,8 +13,10 @@ import {
   Image as ImageIcon,
   Plus,
   Minus,
+  ZoomIn,
+  X,
 } from 'lucide-react';
-import type { Diagnostic, Message } from '../types/traj';
+import type { ContentBlock, Diagnostic, Message } from '../types/traj';
 import { useI18n } from '../i18n';
 import { formatCost, formatDuration, formatTokens } from '../utils/format';
 import { ToolResultCard, ToolUseCard } from './ToolCards';
@@ -407,16 +409,7 @@ export const MessageRow = React.memo(function MessageRow({
                 );
               }
               if (block.type === 'image_ref') {
-                return (
-                  <div
-                    key={bIdx}
-                    className="flex items-center gap-2 px-3 py-2 rounded-lg border border-[var(--pt-border)] bg-[var(--pt-surface-2)] text-[12px]"
-                  >
-                    <ImageIcon className="w-4 h-4 text-blue-500" />
-                    <span className="font-mono">{block.media_type ?? 'image/*'}</span>
-                    {block.url && <span className="text-[var(--pt-text-muted)] truncate">{block.url}</span>}
-                  </div>
-                );
+                return <ImageRefCard key={bIdx} block={block} />;
               }
               return null;
             })}
@@ -559,6 +552,131 @@ function ThinkingCard({
       {open && (
         <div className="px-3 py-2 text-[12px] text-[var(--pt-text-secondary)] italic whitespace-pre-wrap leading-relaxed">
           {highlightMatch(text, searchQuery)}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function isRenderableImageURL(url?: string): boolean {
+  if (!url) return false;
+  return (
+    url.startsWith('data:image/') ||
+    url.startsWith('https://') ||
+    url.startsWith('http://')
+  );
+}
+
+function formatImageBytes(bytes?: number): string | null {
+  if (!bytes || bytes <= 0) return null;
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function ImageRefCard({ block }: { block: ContentBlock }) {
+  const [loadErr, setLoadErr] = useState(false);
+  const [zoomed, setZoomed] = useState(false);
+
+  const canRender = isRenderableImageURL(block.url) && !loadErr;
+  const sizeLabel = formatImageBytes(block.data_bytes);
+  const urlPreview =
+    block.url && block.url.startsWith('data:')
+      ? `${block.url.slice(0, 42)}…`
+      : block.url;
+
+  return (
+    <div className="rounded-lg border border-[var(--pt-border)] bg-[var(--pt-surface-2)] overflow-hidden text-[12px]">
+      <div className="flex items-center gap-2 px-3 py-1.5 border-b border-[var(--pt-border)]/70">
+        <ImageIcon className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+        <span className="font-mono text-[11px] font-semibold text-[var(--pt-text)]">
+          {block.media_type ?? 'image/*'}
+        </span>
+        {sizeLabel && (
+          <span className="font-mono text-[10.5px] text-[var(--pt-text-muted)] tabular-nums">
+            {sizeLabel}
+          </span>
+        )}
+        {urlPreview && (
+          <span
+            className="text-[11px] text-[var(--pt-text-muted)] truncate min-w-0 flex-1 font-mono"
+            title={block.url?.startsWith('data:') ? 'Inline data URL image' : block.url}
+          >
+            {urlPreview}
+          </span>
+        )}
+        {canRender && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setZoomed(true);
+            }}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--pt-border)] bg-[var(--pt-surface)] text-[10.5px] text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)] hover:border-blue-500/50 transition cursor-pointer shrink-0"
+            title="Zoom image"
+          >
+            <ZoomIn className="w-3 h-3" />
+            Zoom
+          </button>
+        )}
+      </div>
+
+      {canRender && block.url ? (
+        <div className="p-2.5 bg-black/[0.03] dark:bg-black/20 flex items-center">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setZoomed(true);
+            }}
+            className="group relative rounded-md overflow-hidden border border-[var(--pt-border)] bg-[var(--pt-surface)] cursor-zoom-in focus:outline-none focus:ring-2 focus:ring-blue-500"
+          >
+            <img
+              src={block.url}
+              alt={block.media_type ?? 'Trajectory image attachment'}
+              loading="lazy"
+              onError={() => setLoadErr(true)}
+              className="max-h-56 max-w-full object-contain block"
+            />
+          </button>
+        </div>
+      ) : (
+        <div className="px-3 py-2 text-[11px] text-[var(--pt-text-muted)]">
+          {loadErr
+            ? 'Image preview could not be loaded.'
+            : 'External or non-renderable image reference.'}
+        </div>
+      )}
+
+      {zoomed && canRender && block.url && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            e.stopPropagation();
+            setZoomed(false);
+          }}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-6 cursor-zoom-out"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative max-w-[92vw] max-h-[90vh] flex flex-col items-center gap-2"
+          >
+            <button
+              type="button"
+              onClick={() => setZoomed(false)}
+              className="self-end inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-black/60 text-white hover:bg-black/80 text-[12px] cursor-pointer"
+              aria-label="Close image preview"
+            >
+              <X className="w-4 h-4" />
+              Close
+            </button>
+            <img
+              src={block.url}
+              alt={block.media_type ?? 'Zoomed image attachment'}
+              className="max-w-[90vw] max-h-[82vh] object-contain rounded-lg border border-white/15 shadow-2xl bg-black/40"
+            />
+          </div>
         </div>
       )}
     </div>

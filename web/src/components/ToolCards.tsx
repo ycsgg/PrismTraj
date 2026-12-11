@@ -84,13 +84,36 @@ export function ToolUseCard({
   ) {
     return <BashCard block={block} input={input} linkedSpans={linkedSpans} searchQuery={searchQuery} />;
   }
-  if (norm === 'edit' || norm === 'str_replace_editor' || norm === 'edit_file') {
+  if (
+    norm === 'edit' ||
+    norm === 'str_replace_editor' ||
+    norm === 'edit_file' ||
+    norm === 'replace_file_content' ||
+    norm === 'multi_replace_file_content'
+  ) {
     return <EditDiffCard block={block} input={input} searchQuery={searchQuery} />;
   }
-  if (norm === 'read' || norm === 'write' || norm === 'read_file' || norm === 'write_file') {
+  if (
+    norm === 'read' ||
+    norm === 'write' ||
+    norm === 'read_file' ||
+    norm === 'view_file' ||
+    norm === 'write_file' ||
+    norm === 'write_to_file'
+  ) {
     return <ReadWriteCard block={block} input={input} isWrite={norm.includes('write')} searchQuery={searchQuery} />;
   }
-  if (norm === 'grep' || norm === 'glob' || norm === 'search' || norm === 'websearch' || norm === 'web_search' || norm === 'ripgrep') {
+  if (
+    norm === 'grep' ||
+    norm === 'grep_search' ||
+    norm === 'glob' ||
+    norm === 'find_by_name' ||
+    norm === 'search' ||
+    norm === 'websearch' ||
+    norm === 'web_search' ||
+    norm === 'search_web' ||
+    norm === 'ripgrep'
+  ) {
     return <SearchCard block={block} input={input} linkedSpans={linkedSpans} searchQuery={searchQuery} />;
   }
   if (norm === 'todowrite' || norm === 'todo_write') {
@@ -142,7 +165,17 @@ function BashCard({
   searchQuery?: string;
 }) {
   const { t } = useI18n();
-  const cmd = String(input?.command ?? input?.cmd ?? input?.chars ?? block.tool_input_raw ?? '');
+  const cmd = String(
+    input?.command ??
+      input?.cmd ??
+      input?.CommandLine ??
+      input?.command_line ??
+      input?.script ??
+      input?.chars ??
+      block.tool_input_raw ??
+      ''
+  );
+  const summaryLabel = typeof input?.toolSummary === 'string' ? input.toolSummary : null;
   const toolSpan = linkedSpans.find((s) => s.stream === 'tool');
 
   return (
@@ -151,6 +184,11 @@ function BashCard({
         <div className="flex items-center gap-2">
           <Terminal className="w-3.5 h-3.5 text-emerald-400" />
           <span className="font-mono font-semibold text-slate-100">{block.tool_name}</span>
+          {summaryLabel && (
+            <span className="text-slate-300 font-sans truncate max-w-[280px]" title={summaryLabel}>
+              · {summaryLabel}
+            </span>
+          )}
           {toolSpan?.pod && (
             <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px]">
               pod:{toolSpan.pod}
@@ -235,7 +273,15 @@ function EditDiffCard({
   const [expandedChunks, setExpandedChunks] = useState<Record<number, boolean>>({});
 
   const parsed = useMemo(() => {
-    const filePath = String(input?.file_path ?? input?.path ?? input?.file ?? '');
+    const filePath = String(
+      input?.file_path ??
+        input?.path ??
+        input?.file ??
+        input?.Path ??
+        input?.TargetFile ??
+        input?.AbsolutePath ??
+        ''
+    );
     const oldStr =
       typeof input?.old_string === 'string'
         ? input.old_string
@@ -243,7 +289,11 @@ function EditDiffCard({
           ? input.old_str
           : typeof input?.old_text === 'string'
             ? input.old_text
-            : null;
+            : typeof input?.Target === 'string'
+              ? input.Target
+              : typeof input?.TargetContent === 'string'
+                ? input.TargetContent
+                : null;
     const newStr =
       typeof input?.new_string === 'string'
         ? input.new_string
@@ -251,13 +301,59 @@ function EditDiffCard({
           ? input.new_str
           : typeof input?.new_text === 'string'
             ? input.new_text
-            : null;
+            : typeof input?.Replacement === 'string'
+              ? input.Replacement
+              : typeof input?.ReplacementContent === 'string'
+                ? input.ReplacementContent
+                : null;
     if (oldStr !== null && newStr !== null) {
       const diff = computeMyersDiff(oldStr, newStr);
       const chunks = collapseDiffContext(diff, 2);
       const adds = diff.filter((d) => d.type === 'insert').length;
       const dels = diff.filter((d) => d.type === 'delete').length;
       return { filePath: filePath || 'edited_file', chunks, adds, dels, rawPatch: null as string | null };
+    }
+    const rawEdits = Array.isArray(input?.Edits)
+      ? input.Edits
+      : Array.isArray(input?.ReplacementChunks)
+        ? input.ReplacementChunks
+        : null;
+    if (rawEdits && rawEdits.length > 0) {
+      const allChunks: DiffHunkChunk[] = [];
+      let adds = 0;
+      let dels = 0;
+      const copyParts: string[] = [];
+      for (const item of rawEdits) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const tStr =
+          typeof rec.Target === 'string'
+            ? rec.Target
+            : typeof rec.TargetContent === 'string'
+              ? rec.TargetContent
+              : null;
+        const rStr =
+          typeof rec.Replacement === 'string'
+            ? rec.Replacement
+            : typeof rec.ReplacementContent === 'string'
+              ? rec.ReplacementContent
+              : null;
+        if (tStr === null || rStr === null) continue;
+        const diff = computeMyersDiff(tStr, rStr);
+        adds += diff.filter((d) => d.type === 'insert').length;
+        dels += diff.filter((d) => d.type === 'delete').length;
+        allChunks.push(...collapseDiffContext(diff, 2));
+        copyParts.push(rStr);
+      }
+      if (allChunks.length > 0) {
+        return {
+          filePath: filePath || 'edited_file',
+          chunks: allChunks,
+          adds,
+          dels,
+          rawPatch: copyParts.join('\n\n'),
+        };
+      }
     }
     const patchText =
       typeof input?.patch === 'string'
@@ -461,10 +557,31 @@ function ReadWriteCard({
   isWrite: boolean;
   searchQuery?: string;
 }) {
-  const filePath = String(input?.file_path ?? input?.path ?? 'unknown');
-  const content = typeof input?.content === 'string' ? input.content : null;
-  const offset = typeof input?.offset === 'number' ? input.offset : 1;
+  const filePath = String(
+    input?.file_path ??
+      input?.path ??
+      input?.Path ??
+      input?.TargetFile ??
+      input?.AbsolutePath ??
+      'unknown'
+  );
+  const content =
+    typeof input?.content === 'string'
+      ? input.content
+      : typeof input?.Content === 'string'
+        ? input.Content
+        : typeof input?.CodeContent === 'string'
+          ? input.CodeContent
+          : null;
+  const offset =
+    typeof input?.offset === 'number'
+      ? input.offset
+      : typeof input?.StartLine === 'number'
+        ? input.StartLine
+        : 1;
+  const endLine = typeof input?.EndLine === 'number' ? input.EndLine : undefined;
   const limit = typeof input?.limit === 'number' ? input.limit : undefined;
+  const rangeEnd = endLine ?? (limit ? offset + limit - 1 : undefined);
 
   return (
     <div className="rounded-lg border border-[var(--pt-border)] bg-[var(--pt-surface)] overflow-hidden">
@@ -478,7 +595,7 @@ function ReadWriteCard({
           {!isWrite && (
             <span className="text-[var(--pt-text-muted)] font-mono tabular-nums">
               L{offset}
-              {limit ? `–${offset + limit - 1}` : ''}
+              {rangeEnd ? `–${rangeEnd}` : ''}
             </span>
           )}
         </div>
@@ -512,8 +629,15 @@ function SearchCard({
   linkedSpans: LinkedSpan[];
   searchQuery?: string;
 }) {
-  const query = String(input?.pattern ?? input?.query ?? '');
-  const target = String(input?.path ?? input?.target_domain ?? '');
+  const query = String(input?.pattern ?? input?.query ?? input?.Pattern ?? input?.Query ?? '');
+  const target = String(
+    input?.path ??
+      input?.target_domain ??
+      input?.domain ??
+      input?.SearchPath ??
+      input?.SearchDirectory ??
+      ''
+  );
   const isWeb = (block.tool_name || '').toLowerCase().includes('web');
   const netSpans = linkedSpans.filter((s) => s.stream === 'net');
 
@@ -635,8 +759,20 @@ function SubagentCard({
 }) {
   const { t } = useI18n();
   const subId = typeof input?.subagent_id === 'string' ? input.subagent_id : undefined;
-  const role = typeof input?.role === 'string' ? input.role : undefined;
-  const prompt = typeof input?.prompt === 'string' ? input.prompt : '';
+  const role =
+    typeof input?.role === 'string'
+      ? input.role
+      : typeof input?.Role === 'string'
+        ? input.Role
+        : typeof input?.TypeName === 'string'
+          ? input.TypeName
+          : undefined;
+  const prompt =
+    typeof input?.prompt === 'string'
+      ? input.prompt
+      : typeof input?.Prompt === 'string'
+        ? input.Prompt
+        : '';
 
   return (
     <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/5 overflow-hidden">
