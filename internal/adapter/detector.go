@@ -381,12 +381,22 @@ func loadGenericDir(dir, datasetID string, sourceKind ir.SourceKind, label strin
 
 	var trials []*ir.TrialRecord
 	formatCounts := map[ir.FormatKind]int{}
+	seenIDs := map[string]int{}
 	for _, res := range loaded {
 		if len(res.trials) == 0 {
 			continue
 		}
 		formatCounts[res.format] += len(res.trials)
-		trials = append(trials, res.trials...)
+		for _, tr := range res.trials {
+			if tr != nil && tr.IR != nil {
+				baseID := tr.IR.Summary.ID
+				seenIDs[baseID]++
+				if seenIDs[baseID] > 1 {
+					tr.IR.Summary.ID = fmt.Sprintf("%s__%d", baseID, seenIDs[baseID])
+				}
+			}
+			trials = append(trials, tr)
+		}
 	}
 
 	dominant := ir.FormatGenericJSONL

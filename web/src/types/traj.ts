@@ -505,3 +505,146 @@ export interface PinnedTarget {
   conv_id: string;
   msg_idx: number;
 }
+
+// Non-destructive AI Curation Overlay (matches internal/curation/store.go)
+export interface ConvAnnotation {
+  conv_id: string;
+  display_title?: string;
+  role_tag?: string;
+  task_id?: string;
+  task_title?: string;
+  summary?: string;
+  stateless_runs?: boolean;
+  hide_by_default?: boolean;
+  order?: number;
+}
+
+export interface SegmentSelector {
+  conv_id: string;
+  segments?: number[];
+  turn_range?: number[];
+  msg_refs?: string[];
+}
+
+export interface VirtualLane {
+  lane_id: string;
+  title: string;
+  role_tag?: string;
+  task_id?: string;
+  mode: string; // 'split' | 'merge' | 'stateless_runs'
+  summary?: string;
+  selectors: SegmentSelector[];
+}
+
+export interface TopologyNode {
+  node_id: string;
+  kind?: string; // 'session' | 'task' | 'worker' | 'verifier'
+  title: string;
+  parent_node_id?: string;
+  role_tag?: string;
+  status?: string;
+  conv_ids?: string[];
+  lane_ids?: string[];
+}
+
+export interface TopologyEdge {
+  from_id?: string;
+  from_ref?: string;
+  to_id: string;
+  edge_type: string; // 'split' | 'restart' | 'triggers_verify' | 'handoff' | 'spawn' | 'notice'
+  label?: string;
+}
+
+export interface TopologyOverlay {
+  replace_heuristic_links?: boolean;
+  nodes?: TopologyNode[];
+  edges?: TopologyEdge[];
+}
+
+export interface Chapter {
+  chapter_id: string;
+  title: string;
+  turn_range?: number[];
+  primary_lanes?: string[];
+  summary: string;
+  outcome_badge?: string;
+  key_refs?: string[];
+}
+
+export interface Milestone {
+  turn?: number;
+  ref: string;
+  conv_id?: string;
+  msg_ref?: string;
+  kind: string; // 'split' | 'pivot' | 'restart' | 'breakthrough' | 'submit' | 'complete' | 'blocker' | 'info'
+  title: string;
+  note?: string;
+}
+
+export interface DiagnosticDisposition {
+  issue_id: string;
+  disposition: string; // 'benign_stateless_reset' | 'noise' | 'root_cause' | 'note'
+  reason?: string;
+}
+
+export interface TrialCuration {
+  trial_id: string;
+  updated_at: string;
+  curated_by?: string;
+  logical_main_conv_id?: string;
+  task_summary?: string;
+  final_outcome_summary?: string;
+  key_artifacts?: string[];
+  key_evidence_refs?: string[];
+  conversations?: Record<string, ConvAnnotation>;
+  virtual_lanes?: VirtualLane[];
+  topology?: TopologyOverlay;
+  chapters?: Chapter[];
+  milestones?: Milestone[];
+  diagnostic_dispositions?: Record<string, DiagnosticDisposition>;
+}
+
+export interface TrialCurationResponse {
+  trial_id: string;
+  has_curation: boolean;
+  curation?: TrialCuration;
+}
+
+export type ViewCurationMode = 'curated' | 'raw';
+
+// One-click AI Curation API (matches internal/ai/curate.go)
+export type AIProtocol = 'openai' | 'anthropic';
+
+export interface AIServerConfig {
+  server_configured: boolean;
+  protocol: AIProtocol;
+  base_url?: string;
+  model?: string;
+}
+
+export interface AICurateRequest {
+  protocol?: AIProtocol;
+  base_url?: string;
+  api_key?: string;
+  model?: string;
+  max_steps?: number;
+  language?: 'zh' | 'en';
+}
+
+export interface AICurateEvent {
+  type: 'start' | 'step' | 'curation' | 'done' | 'error';
+  trial_id?: string;
+  model?: string;
+  step?: number;
+  max_steps?: number;
+  tool?: string;
+  args_preview?: string;
+  ok?: boolean;
+  is_curate_write?: boolean;
+  approx_tokens?: number;
+  total_tokens?: number;
+  error?: string;
+  summary?: string;
+  has_curation?: boolean;
+  curation?: TrialCuration;
+}

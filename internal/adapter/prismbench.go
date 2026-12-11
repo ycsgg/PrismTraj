@@ -905,15 +905,17 @@ type turnAnchor struct {
 	endTS   time.Time
 }
 
-// chainState tracks an active conversation chain while streaming llm_trace.jsonl in O(N).
+// chainState tracks an active conversation branch while streaming llm_trace.jsonl in O(N).
 type chainState struct {
-	convIdx    int
-	lastSeq    int64
-	msgHashes  [][32]byte
-	toolsSeq   int64
-	toolNames  []string
-	systemSeq  int64
-	systemHash [32]byte
+	convIdx       int
+	lastSeq       int64
+	tipNode       int32
+	tipDepth      int
+	lastSucceeded bool
+	toolsSeq      int64
+	toolNames     []string
+	systemSeq     int64
+	systemHash    [32]byte
 }
 
 func assemblePrismBenchTrialIR(
@@ -930,14 +932,13 @@ func assemblePrismBenchTrialIR(
 	cmps []ir.Comparison,
 	dlvs []ir.Deliverable,
 ) *ir.TrialRecord {
-	systemsBySeq := map[int64]string{}
 	toolsBySeq := map[int64][]ir.ToolDecl{}
 	toolDeclsMap := map[string]ir.ToolDecl{}
 	toolDeclsOrder := []string{}
 
-	// Map seq -> chain index & message count for O(N) prefix_ref lookup.
-	seqToChain := map[int64]int{}
-	seqToMsgLen := map[int64]int{}
+	// Pass 1: Build exact immutable Prefix Trie + maxEventIdx lookahead + delta tool_call_ids.
+	trie, preIndexed := buildPBPrefixIndex(llmEvents)
+	toolCallToChain := map[string]int{}
 
 	var convs []ir.Conversation
 	var chains []*chainState
@@ -1035,27 +1036,19 @@ func assemblePrismBenchTrialIR(
 			lastModel = ev.UpstreamModel
 		}
 
-		// Resolve system & tools from request (supporting O(N) refs).
-		var reqSystem string
-		var reqSystemSeq int64
+		// Resolve system & tools from pre-indexed Pass 1 + request tools.
+		pre := preIndexed[idx]
+		reqSystem := pre.reqSystem
+		reqSystemSeq := pre.reqSystemSeq
+		sysHash := pre.sysHash
 		var reqTools []ir.ToolDecl
 		var reqToolsSeq int64
-		var deltaMsgs []any
-		var hasRef bool
-		var refSeq int64
-		var refCount int
-		hasFullRequest := len(ev.Request) > 0
+		deltaMsgs := pre.deltaMsgs
+		hasRef := pre.hasRef
+		refCount := pre.refCount
+		hasFullRequest := pre.hasFullRequest
 
 		if hasFullRequest {
-			if rs, ok := asInt64(ev.Request["system_ref_seq"]); ok {
-				reqSystem = systemsBySeq[rs]
-				reqSystemSeq = rs
-			} else if sys := asString(ev.Request["system"]); sys != "" {
-				reqSystem = sys
-				reqSystemSeq = seq
-				systemsBySeq[seq] = sys
-			}
-
 			if ts, ok := asInt64(ev.Request["tools_ref_seq"]); ok {
 				reqTools = toolsBySeq[ts]
 				reqToolsSeq = ts
@@ -1064,170 +1057,250 @@ func assemblePrismBenchTrialIR(
 				reqToolsSeq = seq
 				toolsBySeq[seq] = reqTools
 			}
-
-			if refMap := asMap(ev.Request["messages_prefix_ref"]); refMap != nil {
-				rs, okS := asInt64(refMap["seq"])
-				rc, okC := asInt64(refMap["count"])
-				if okS && okC && rc >= 0 {
-					hasRef = true
-					refSeq = rs
-					refCount = int(rc)
-					deltaMsgs = asSlice(ev.Request["messages_delta"])
-				}
-			} else if fullMsgs := asSlice(ev.Request["messages"]); len(fullMsgs) > 0 {
-				deltaMsgs = fullMsgs
-			}
 		}
 
-		// Determine which conversation chain this turn belongs to and whether a segment boundary occurred.
+		// Determine which conversation branch this turn belongs to using Prefix Trie + tool_call_id causal chains.
 		var chain *chainState
 		boundaryKind := ir.BoundaryKind("")
 		boundaryReason := ""
 		var toolsAdded, toolsRemoved []string
 		repeatedPrefixLen := 0
+		forkParentIdx := -1
+		forkAnchorRef := ""
+		isBranchFork := false
 
-		if hasFullRequest {
-			if hasRef {
-				if cIdx, ok := seqToChain[refSeq]; ok && cIdx < len(chains) {
-					chain = chains[cIdx]
-					prevLen := seqToMsgLen[refSeq]
-					if refCount < prevLen {
-						boundaryKind = ir.BoundaryCompaction
-						boundaryReason = fmt.Sprintf("Context prefix shortened from %d to %d messages", prevLen, refCount)
-					} else if reqToolsSeq != 0 && chain.toolsSeq != 0 && reqToolsSeq != chain.toolsSeq {
-						boundaryKind = ir.BoundaryToolsetChange
-						toolsAdded, toolsRemoved = diffToolNames(chain.toolNames, toolNamesOf(reqTools))
-						repeatedPrefixLen = refCount
-						boundaryReason = fmt.Sprintf("Toolset updated (+%d / -%d)", len(toolsAdded), len(toolsRemoved))
-					}
-					// Update chain hashes (O(delta) work!)
-					prefixHashes := chain.msgHashes
-					if refCount < len(prefixHashes) {
-						prefixHashes = append([][32]byte(nil), prefixHashes[:refCount]...)
-					}
-					for _, m := range deltaMsgs {
-						prefixHashes = append(prefixHashes, hashJSONAny(m))
-					}
-					chain.msgHashes = prefixHashes
-					chain.lastSeq = seq
-					seqToChain[seq] = cIdx
-					seqToMsgLen[seq] = len(prefixHashes)
-				}
-			} else if len(deltaMsgs) > 0 {
-				// Full messages provided (k == 0 or non-deduped): compute hashes & match against existing chains.
-				curHashes := make([][32]byte, len(deltaMsgs))
-				for i, m := range deltaMsgs {
-					curHashes[i] = hashJSONAny(m)
-				}
-				bestChainIdx := -1
-				bestPrefix := 0
-				for ci := len(chains) - 1; ci >= 0; ci-- {
-					prev := chains[ci].msgHashes
-					limit := len(prev)
-					if len(curHashes) < limit {
-						limit = len(curHashes)
-					}
-					k := 0
-					for k < limit && prev[k] == curHashes[k] {
-						k++
-					}
-					if k > bestPrefix {
-						bestPrefix = k
-						bestChainIdx = ci
-					}
-				}
-				if bestChainIdx >= 0 && bestPrefix > 0 {
-					chain = chains[bestChainIdx]
-					prevLen := len(chain.msgHashes)
-					if bestPrefix < prevLen {
-						boundaryKind = ir.BoundaryCompaction
-						boundaryReason = fmt.Sprintf("Context prefix shortened from %d to %d messages", prevLen, bestPrefix)
-					} else if reqToolsSeq != 0 && chain.toolsSeq != 0 && reqToolsSeq != chain.toolsSeq {
-						boundaryKind = ir.BoundaryToolsetChange
-						toolsAdded, toolsRemoved = diffToolNames(chain.toolNames, toolNamesOf(reqTools))
-						repeatedPrefixLen = bestPrefix
-					}
-					deltaMsgs = deltaMsgs[bestPrefix:]
-					chain.msgHashes = curHashes
-					chain.lastSeq = seq
-					seqToChain[seq] = bestChainIdx
-					seqToMsgLen[seq] = len(curHashes)
+		startNewConv := func(parentIdx int, spawnRef string, forked bool) *chainState {
+			convIdx := len(convs)
+			convID := "main"
+			title := "Main Conversation"
+			isMain := convIdx == 0
+			parentID := ""
+			roleLabel := "primary"
+			if !isMain {
+				if parentIdx >= 0 && parentIdx < len(convs) {
+					parentID = convs[parentIdx].ID
 				} else {
-					// Check if this is full compaction (k == 0) on main chain vs new subagent/auxiliary chain.
-					sysHash := sha256.Sum256([]byte(reqSystem))
-					if len(chains) > 0 && !ev.IsAuxiliary && sysHash == chains[0].systemHash && reqSystem != "" {
-						// Full compaction on main conversation
+					parentID = "main"
+				}
+				if ev.IsAuxiliary {
+					convID = fmt.Sprintf("aux-%d", convIdx)
+					title = fmt.Sprintf("Auxiliary #%d", convIdx)
+					roleLabel = "auxiliary"
+				} else if forked {
+					convID = fmt.Sprintf("branch-%d", convIdx)
+					title = fmt.Sprintf("Branch #%d", convIdx)
+					roleLabel = "branch"
+				} else {
+					convID = fmt.Sprintf("subagent-%d", convIdx)
+					title = fmt.Sprintf("Subagent #%d", convIdx)
+					roleLabel = "subagent"
+				}
+			}
+			convs = append(convs, ir.Conversation{
+				ID:           convID,
+				Title:        title,
+				IsMain:       isMain,
+				ParentConvID: parentID,
+				AgentRole:    roleLabel,
+				SpawnMsgRef:  spawnRef,
+				SystemPrompt: reqSystem,
+				Segments: []ir.Segment{{
+					Index:        0,
+					BoundaryKind: ir.BoundaryInitial,
+				}},
+			})
+			cs := &chainState{
+				convIdx:    convIdx,
+				lastSeq:    seq,
+				tipNode:    pre.endNode,
+				tipDepth:   pre.depth,
+				toolsSeq:   reqToolsSeq,
+				toolNames:  toolNamesOf(reqTools),
+				systemSeq:  reqSystemSeq,
+				systemHash: sysHash,
+			}
+			chains = append(chains, cs)
+
+			// Emit initial system message if present (omit duplicate full system prompt on forked child branches).
+			if reqSystem != "" && !forked {
+				sysMsg := ir.Message{
+					ConvID: convID,
+					SegIdx: 0,
+					MsgIdx: 0,
+					Role:   "system",
+					Blocks: []ir.ContentBlock{{Type: "text", Text: reqSystem}},
+				}
+				sysMsg.Ref = fmt.Sprintf("m/%d/%d", 0, 0)
+				sysMsg.Summary = summarizeMessage(&sysMsg)
+				convs[convIdx].Segments[0].Messages = append(convs[convIdx].Segments[0].Messages, sysMsg)
+				addToolDecls(reqTools, sysMsg.Ref)
+			} else if len(reqTools) > 0 {
+				addToolDecls(reqTools, "m/0/0")
+			}
+			return cs
+		}
+
+		if hasFullRequest && pre.endNode > 0 {
+			// Priority 1: Exact tool_call_id causal continuation.
+			for _, cid := range pre.deltaToolResultIDs {
+				if cIdx, ok := toolCallToChain[cid]; ok && cIdx < len(chains) {
+					cand := chains[cIdx]
+					if cand.tipNode > 0 && trie.isAncestor(cand.tipNode, pre.endNode) {
+						chain = cand
+						if !hasRef && cand.tipDepth > 0 && cand.tipDepth <= len(deltaMsgs) {
+							deltaMsgs = deltaMsgs[cand.tipDepth:]
+						} else if hasRef && cand.tipDepth > refCount {
+							skip := cand.tipDepth - refCount
+							if skip <= len(deltaMsgs) {
+								deltaMsgs = deltaMsgs[skip:]
+							}
+						}
+						break
+					}
+				}
+			}
+
+			// Priority 2: Exact tip extension (normal linear next turn or error retry).
+			if chain == nil {
+				bestTipIdx := -1
+				bestTipDepth := -1
+				for ci := len(chains) - 1; ci >= 0; ci-- {
+					cand := chains[ci]
+					if cand.tipNode <= 0 {
+						continue
+					}
+					if !trie.isAncestor(cand.tipNode, pre.endNode) {
+						continue
+					}
+					// If endNode == cand.tipNode (0 new messages), only reuse cand if its prior turn errored (retry);
+					// if cand already succeeded, this is a parallel worker / stateless duplicate with identical opening prompt!
+					if pre.endNode == cand.tipNode && cand.lastSucceeded {
+						continue
+					}
+					// Require matching system prompt when extending a shallow depth-1 tip to prevent unrelated subagents merging.
+					if cand.tipDepth <= 1 && reqSystem != "" && cand.systemHash != sysHash {
+						continue
+					}
+					if cand.tipDepth > bestTipDepth {
+						bestTipDepth = cand.tipDepth
+						bestTipIdx = ci
+					}
+				}
+				if bestTipIdx >= 0 {
+					chain = chains[bestTipIdx]
+					if !hasRef && chain.tipDepth > 0 && chain.tipDepth <= len(deltaMsgs) {
+						deltaMsgs = deltaMsgs[chain.tipDepth:]
+					} else if hasRef && chain.tipDepth > refCount {
+						skip := chain.tipDepth - refCount
+						if skip <= len(deltaMsgs) {
+							deltaMsgs = deltaMsgs[skip:]
+						}
+					}
+				}
+			}
+
+			// Priority 3: Strict ancestor match (0 < lcaDepth < cand.tipDepth) OR identical-tip parallel start -> Fork vs Compaction!
+			if chain == nil {
+				bestAncIdx := -1
+				var bestLCA int32
+				bestLCADepth := 0
+				for ci := len(chains) - 1; ci >= 0; ci-- {
+					cand := chains[ci]
+					if cand.tipNode <= 0 {
+						continue
+					}
+					lca := trie.lca(cand.tipNode, pre.endNode)
+					d := trie.nodes[lca].depth
+					if d > bestLCADepth {
+						bestLCADepth = d
+						bestLCA = lca
+						bestAncIdx = ci
+					}
+				}
+
+				if bestAncIdx >= 0 && bestLCADepth > 0 {
+					parentCand := chains[bestAncIdx]
+					// Compute exact post-LCA delta slice.
+					postLCADelta := deltaMsgs
+					if !hasRef && bestLCADepth <= len(deltaMsgs) {
+						postLCADelta = deltaMsgs[bestLCADepth:]
+					} else if hasRef && bestLCADepth > refCount {
+						skip := bestLCADepth - refCount
+						if skip <= len(deltaMsgs) {
+							postLCADelta = deltaMsgs[skip:]
+						}
+					}
+
+					// Theorem: if parentCand.tipNode still receives future turns after idx (maxEventIdx > idx),
+					// this CANNOT be a compaction of parentCand — it is deterministically a concurrent Fork!
+					parentStillAlive := trie.nodes[parentCand.tipNode].maxEventIdx > idx
+					isIdenticalRootRestart := pre.depth == bestLCADepth && len(postLCADelta) == 0
+					isLinearRecovery := !parentStillAlive &&
+						!isIdenticalRootRestart &&
+						bestLCADepth >= parentCand.tipDepth-2 &&
+						len(postLCADelta) > 0 &&
+						(reqSystem == "" || sysHash == parentCand.systemHash)
+					isCompaction := !parentStillAlive &&
+						!isIdenticalRootRestart &&
+						pre.depth < parentCand.tipDepth &&
+						(isPBCompactionDelta(postLCADelta) || (bestLCADepth <= 2 && parentCand.tipDepth >= 4 && len(postLCADelta) > 0 && reqSystem != "" && sysHash == parentCand.systemHash))
+
+					if isCompaction {
+						chain = parentCand
+						deltaMsgs = postLCADelta
+						boundaryKind = ir.BoundaryCompaction
+						boundaryReason = fmt.Sprintf("Context prefix shortened from %d to %d messages", parentCand.tipDepth, bestLCADepth)
+					} else if isLinearRecovery {
+						// Replaced last 1-2 messages after an aborted/errored turn (e.g. "Continue from where you left off") -> stay on parentCand!
+						chain = parentCand
+						deltaMsgs = postLCADelta
+						boundaryKind = ir.BoundaryContextUpdate
+						boundaryReason = fmt.Sprintf("Recovered conversation from depth %d (replaced %d trailing messages)", bestLCADepth, parentCand.tipDepth-bestLCADepth)
+					} else {
+						// Hot-Fork or parallel worker branch!
+						isBranchFork = true
+						forkParentIdx = parentCand.convIdx
+						if bestLCA > 0 && trie.nodes[bestLCA].firstConvIdx >= 0 {
+							forkParentIdx = trie.nodes[bestLCA].firstConvIdx
+							forkAnchorRef = trie.nodes[bestLCA].firstMsgRef
+						}
+						if !isIdenticalRootRestart {
+							deltaMsgs = postLCADelta
+						}
+						chain = startNewConv(forkParentIdx, forkAnchorRef, true)
+					}
+				}
+			}
+
+			// Priority 4: Zero prefix match (k == 0) -> Full compaction on main (if main is not still alive on old tip) OR new subagent.
+			startedNew := isBranchFork
+			if chain == nil {
+				if len(chains) > 0 && !ev.IsAuxiliary && sysHash == chains[0].systemHash && reqSystem != "" {
+					mainStillAlive := chains[0].tipNode > 0 && trie.nodes[chains[0].tipNode].maxEventIdx > idx
+					if !mainStillAlive {
 						chain = chains[0]
 						boundaryKind = ir.BoundaryCompaction
-						boundaryReason = fmt.Sprintf("Full context compaction (previous %d messages compressed)", len(chain.msgHashes))
-						chain.msgHashes = curHashes
-						chain.lastSeq = seq
-						seqToChain[seq] = 0
-						seqToMsgLen[seq] = len(curHashes)
+						boundaryReason = fmt.Sprintf("Full context compaction (previous %d messages compressed)", chains[0].tipDepth)
 					} else {
-						// Start a new conversation (main if first, else subagent/auxiliary)
-						convIdx := len(convs)
-						convID := "main"
-						title := "Main Conversation"
-						isMain := convIdx == 0
-						parentID := ""
-						roleLabel := "primary"
-						if !isMain {
-							if ev.IsAuxiliary {
-								convID = fmt.Sprintf("aux-%d", convIdx)
-								title = fmt.Sprintf("Auxiliary #%d", convIdx)
-								roleLabel = "auxiliary"
-							} else {
-								convID = fmt.Sprintf("subagent-%d", convIdx)
-								title = fmt.Sprintf("Subagent #%d", convIdx)
-								roleLabel = "subagent"
-							}
-							parentID = "main"
-						}
-						convs = append(convs, ir.Conversation{
-							ID:           convID,
-							Title:        title,
-							IsMain:       isMain,
-							ParentConvID: parentID,
-							AgentRole:    roleLabel,
-							SystemPrompt: reqSystem,
-							Segments: []ir.Segment{{
-								Index:        0,
-								BoundaryKind: ir.BoundaryInitial,
-							}},
-						})
-						cs := &chainState{
-							convIdx:    convIdx,
-							lastSeq:    seq,
-							msgHashes:  curHashes,
-							toolsSeq:   reqToolsSeq,
-							toolNames:  toolNamesOf(reqTools),
-							systemSeq:  reqSystemSeq,
-							systemHash: sysHash,
-						}
-						chains = append(chains, cs)
-						chain = cs
-						seqToChain[seq] = convIdx
-						seqToMsgLen[seq] = len(curHashes)
-
-						// Emit initial system message if present
-						if reqSystem != "" {
-							sysMsg := ir.Message{
-								ConvID: convID,
-								SegIdx: 0,
-								MsgIdx: 0,
-								Role:   "system",
-								Blocks: []ir.ContentBlock{{Type: "text", Text: reqSystem}},
-							}
-							sysMsg.Ref = fmt.Sprintf("m/%d/%d", 0, 0)
-							sysMsg.Summary = summarizeMessage(&sysMsg)
-							convs[convIdx].Segments[0].Messages = append(convs[convIdx].Segments[0].Messages, sysMsg)
-							addToolDecls(reqTools, sysMsg.Ref)
-						} else if len(reqTools) > 0 {
-							addToolDecls(reqTools, "m/0/0")
-						}
+						chain = startNewConv(0, "", false)
+						startedNew = true
 					}
+				} else {
+					chain = startNewConv(0, "", false)
+					startedNew = true
 				}
+			}
+			if !startedNew {
+				// Existing chain matched (including Priority 4 compaction!): check toolset change boundary & ALWAYS advance tip.
+				if boundaryKind == "" && reqToolsSeq != 0 && chain.toolsSeq != 0 && reqToolsSeq != chain.toolsSeq {
+					boundaryKind = ir.BoundaryToolsetChange
+					toolsAdded, toolsRemoved = diffToolNames(chain.toolNames, toolNamesOf(reqTools))
+					repeatedPrefixLen = chain.tipDepth
+					boundaryReason = fmt.Sprintf("Toolset updated (+%d / -%d)", len(toolsAdded), len(toolsRemoved))
+				}
+				chain.tipNode = pre.endNode
+				chain.tipDepth = pre.depth
+				chain.lastSeq = seq
 			}
 		}
 
@@ -1385,13 +1458,20 @@ func assemblePrismBenchTrialIR(
 			if b.Type == "tool_use" {
 				llmToolCalls++
 				turnTools = append(turnTools, b.ToolName)
-				if b.ToolCallID != "" && b.ToolName != "" {
-					callIDToToolName[b.ToolCallID] = b.ToolName
+				if b.ToolCallID != "" {
+					if b.ToolName != "" {
+						callIDToToolName[b.ToolCallID] = b.ToolName
+					}
+					toolCallToChain[b.ToolCallID] = chain.convIdx
 				}
 			}
 		}
 
 		seg.Messages = append(seg.Messages, respMsg)
+		chain.lastSucceeded = ev.Error == "" && ev.StatusCode < 400 && ev.StopReason != "error" && len(respMsg.Blocks) > 0
+		if pre.endNode > 0 {
+			trie.claimAnchor(pre.endNode, chain.convIdx, respMsg.Ref)
+		}
 
 		// Record turn anchor for tool/net alignment.
 		if evTS != nil {
@@ -1443,11 +1523,20 @@ func assemblePrismBenchTrialIR(
 		})
 	}
 
-	// Link subagent conversations to parent spawn/collect messages by timestamp.
+	// Link subagent conversations to parent spawn/collect messages by timestamp
+	// (preserving exact Prefix Trie fork anchors already recorded in SpawnMsgRef!).
 	if len(convs) > 1 {
+		convIDToIdx := make(map[string]int, len(convs))
+		for ci := range convs {
+			convIDToIdx[convs[ci].ID] = ci
+		}
 		for ci := 1; ci < len(convs); ci++ {
 			if len(convs[ci].Segments) == 0 || len(convs[ci].Segments[0].Messages) == 0 {
 				continue
+			}
+			parentIdx := 0
+			if pIdx, ok := convIDToIdx[convs[ci].ParentConvID]; ok {
+				parentIdx = pIdx
 			}
 			var subStart, subEnd *time.Time
 			for _, seg := range convs[ci].Segments {
@@ -1465,15 +1554,30 @@ func assemblePrismBenchTrialIR(
 				}
 			}
 			if subStart != nil {
+				hasExactSpawn := convs[ci].SpawnMsgRef != ""
+				var spawnTS *time.Time
 				for _, a := range anchors {
-					if a.convIdx != 0 {
+					if a.convIdx != parentIdx {
 						continue
 					}
-					if !a.ts.After(*subStart) {
+					if !hasExactSpawn && !a.ts.After(*subStart) {
 						convs[ci].SpawnMsgRef = a.msgRef
+						cp := a.ts
+						spawnTS = &cp
+					} else if hasExactSpawn && a.msgRef == convs[ci].SpawnMsgRef && spawnTS == nil {
+						cp := a.ts
+						spawnTS = &cp
 					}
-					if subEnd != nil && !a.ts.Before(*subEnd) && convs[ci].CollectMsgRef == "" {
-						convs[ci].CollectMsgRef = a.msgRef
+				}
+				if subEnd != nil && convs[ci].CollectMsgRef == "" {
+					for _, a := range anchors {
+						if a.convIdx != parentIdx {
+							continue
+						}
+						if !a.ts.Before(*subEnd) && (spawnTS == nil || !a.ts.Before(*spawnTS)) {
+							convs[ci].CollectMsgRef = a.msgRef
+							break
+						}
 					}
 				}
 			}

@@ -21,7 +21,7 @@ import (
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
-		case "export", "summary", "search", "pareto", "ab", "funnel", "inspect", "mcp", "help", "-h", "--help":
+		case "export", "summary", "search", "pareto", "ab", "funnel", "inspect", "mcp", "tool", "help", "-h", "--help":
 			os.Exit(runSubcommand(os.Args[1], os.Args[2:]))
 		case "serve":
 			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)

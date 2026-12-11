@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"github.com/prismtraj/prismtraj/internal/ir"
 	"github.com/prismtraj/prismtraj/internal/mcp"
 	"github.com/prismtraj/prismtraj/internal/search"
+	"github.com/prismtraj/prismtraj/internal/tools"
 )
 
 type kvFlags map[string]string
@@ -48,6 +51,8 @@ func runSubcommand(cmd string, args []string) int {
 		return cmdInspect(args)
 	case "mcp":
 		return cmdMCP(args)
+	case "tool":
+		return cmdTool(args)
 	case "help", "-h", "--help":
 		printCLIUsage(os.Stdout)
 		return 0
@@ -71,6 +76,7 @@ Usage:
   prismtraj funnel [flags] <paths...>        Tool & NetDock execution funnel (+ single-trial call_refs)
   prismtraj inspect --trial <id> <paths...>  Inspect one trial (summary/messages/changes/timeline/issues)
   prismtraj mcp [paths...]                   Run Model Context Protocol (MCP) server over stdio
+  prismtraj tool list|call [flags] [paths]   Invoke single-source AI analysis tools locally or via --server
 
 Examples:
   prismtraj --port 8430 --open ./runs/job_01
@@ -486,6 +492,124 @@ func cmdMCP(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func cmdTool(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: prismtraj tool <list|call> [flags]")
+		return 2
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("tool list", flag.ContinueOnError)
+		format := fs.String("format", "native", "Schema format: native | mcp | openai | anthropic")
+		scope := fs.String("scope", "curate", "Scope: read | curate (read+curate) | all")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		reg := tools.NewRegistry(nil)
+		scopes := tools.ReadAndCurateScopes()
+		switch strings.ToLower(*scope) {
+		case "read":
+			scopes = tools.ReadOnlyScopes()
+		case "all":
+			scopes = tools.AllScopes()
+		}
+		switch strings.ToLower(*format) {
+		case "mcp":
+			return emitJSON(reg.MCPTools(scopes))
+		case "openai":
+			return emitJSON(reg.OpenAITools(scopes))
+		case "anthropic":
+			return emitJSON(reg.AnthropicTools(scopes))
+		default:
+			return emitJSON(reg.Specs(scopes))
+		}
+
+	case "call":
+		// Parse flags in ANY position (before or after <tool_name>) so Go's flag package
+		// never silently drops trailing --args / --server flags!
+		argsJSON := "{}"
+		serverURL := ""
+		var pos []string
+		for i := 0; i < len(rest); i++ {
+			tok := rest[i]
+			switch {
+			case tok == "--args" || tok == "-args":
+				if i+1 >= len(rest) {
+					fmt.Fprintln(os.Stderr, "error: --args requires a JSON string value")
+					return 2
+				}
+				i++
+				argsJSON = rest[i]
+			case strings.HasPrefix(tok, "--args="):
+				argsJSON = strings.TrimPrefix(tok, "--args=")
+			case tok == "--server" || tok == "-server":
+				if i+1 >= len(rest) {
+					fmt.Fprintln(os.Stderr, "error: --server requires a URL value")
+					return 2
+				}
+				i++
+				serverURL = rest[i]
+			case strings.HasPrefix(tok, "--server="):
+				serverURL = strings.TrimPrefix(tok, "--server=")
+			case strings.HasPrefix(tok, "-"):
+				fmt.Fprintf(os.Stderr, "error: unknown flag %q (usage: prismtraj tool call [--server URL] [--args '{...}'] <tool_name> [paths...])\n", tok)
+				return 2
+			default:
+				pos = append(pos, tok)
+			}
+		}
+		if len(pos) == 0 {
+			fmt.Fprintln(os.Stderr, "usage: prismtraj tool call [--server URL] [--args '{...}'] <tool_name> [paths...]")
+			return 2
+		}
+		toolName := pos[0]
+		paths := pos[1:]
+
+		if strings.TrimSpace(serverURL) != "" {
+			if len(paths) > 0 {
+				fmt.Fprintf(os.Stderr, "error: unexpected extra arguments %v when using --server\n", paths)
+				return 2
+			}
+			base := strings.TrimRight(strings.TrimSpace(serverURL), "/")
+			resp, err := http.Post(base+"/api/v1/tools/"+toolName, "application/json", bytes.NewBufferString(argsJSON))
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "http call failed: %v\n", err)
+				return 1
+			}
+			defer resp.Body.Close()
+			body, _ := io.ReadAll(resp.Body)
+			os.Stdout.Write(body)
+			if len(body) > 0 && body[len(body)-1] != '\n' {
+				fmt.Fprintln(os.Stdout)
+			}
+			if resp.StatusCode >= 400 {
+				return 1
+			}
+			return 0
+		}
+
+		mgr, err := loadManagerForPaths(paths)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		reg := tools.NewRegistry(mgr)
+		res := reg.Call(toolName, json.RawMessage(argsJSON), tools.AllScopes())
+		if res.IsError {
+			fmt.Fprintf(os.Stderr, "tool error: %s\n", res.ErrorText)
+			return 1
+		}
+		return emitJSON(map[string]any{"data": res.Data, "meta": res.Meta})
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown tool subcommand %q (use list | call)\n", sub)
+		return 2
+	}
 }
 
 func splitCSV(s string) []string {

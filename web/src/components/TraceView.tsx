@@ -15,10 +15,22 @@ import {
   Layers,
   Plus,
   Minus,
+  Split,
 } from 'lucide-react';
-import type { Conversation, Diagnostic, Message, PinnedTarget, Segment, TrialIR } from '../types/traj';
+import type {
+  Conversation,
+  Diagnostic,
+  Message,
+  PinnedTarget,
+  Segment,
+  TrialCuration,
+  TrialIR,
+  ViewCurationMode,
+} from '../types/traj';
 import { useI18n } from '../i18n';
 import { messageToSearchText } from '../utils/format';
+import { buildVirtualLaneConversation, getRoleTagClasses } from '../utils/curation';
+import { CurationPanel } from './CurationPanel';
 import { MessageRow } from './MessageRow';
 import {
   VirtualMessageList,
@@ -45,6 +57,12 @@ interface TraceViewProps {
   onClearPin: () => void;
   onOpenRaw: (seq?: number) => void;
   onJumpToRef: (ref: string, convId?: string) => void;
+  // Non-destructive AI Curation Overlay
+  curation?: TrialCuration | null;
+  viewCurationMode?: ViewCurationMode;
+  activeLaneId?: string | null;
+  onSelectLane?: (laneId: string | null) => void;
+  onJumpToEvidenceRef?: (ref: string, fallbackConvId?: string, fallbackMsgRef?: string) => void;
 }
 
 const EMPTY_DIAGNOSTICS: Diagnostic[] = [];
@@ -68,6 +86,11 @@ export function TraceView({
   onClearPin,
   onOpenRaw,
   onJumpToRef,
+  curation = null,
+  viewCurationMode = 'raw',
+  activeLaneId = null,
+  onSelectLane,
+  onJumpToEvidenceRef,
 }: TraceViewProps) {
   const { t } = useI18n();
   const findInputRef = useRef<HTMLInputElement>(null);
@@ -83,10 +106,33 @@ export function TraceView({
   const [pendingNewTurns, setPendingNewTurns] = useState(0);
   const [pendingNewMsgs, setPendingNewMsgs] = useState(0);
 
+  const isCurated = Boolean(curation && viewCurationMode === 'curated');
+
+  // Build client-side virtual lane conversations in Curated mode
+  const virtualLaneEntries = useMemo(() => {
+    if (!isCurated || !curation?.virtual_lanes?.length) return [];
+    return curation.virtual_lanes.map((lane) => ({
+      lane,
+      conv: buildVirtualLaneConversation(lane, ir),
+    }));
+  }, [isCurated, curation, ir]);
+
+  const activeLaneEntry = useMemo(
+    () =>
+      isCurated && activeLaneId
+        ? virtualLaneEntries.find((e) => e.lane.lane_id === activeLaneId) ?? null
+        : null,
+    [isCurated, activeLaneId, virtualLaneEntries]
+  );
+
   const activeConv: Conversation =
-    ir.conversations.find((c) => c.id === activeConvId) ?? ir.conversations[0];
+    activeLaneEntry?.conv ??
+    ir.conversations.find((c) => c.id === activeConvId) ??
+    ir.conversations[0];
   const resolvedConvId = activeConv?.id ?? activeConvId;
-  const convKey = `${ir.summary.id}:${resolvedConvId}`;
+  const activeConvAnnotation =
+    isCurated && !activeLaneEntry ? curation?.conversations?.[resolvedConvId] : undefined;
+  const convKey = `${ir.summary.id}:${isCurated ? 'cur' : 'raw'}:${resolvedConvId}`;
 
   const streamItems = useMemo<VirtualStreamItem[]>(() => {
     if (!activeConv) return [];
@@ -102,13 +148,13 @@ export function TraceView({
       for (const msg of seg.messages) {
         out.push({
           type: 'message',
-          key: msg.ref,
+          key: activeLaneEntry ? `${msg.conv_id}:${msg.ref}` : msg.ref,
           message: msg,
         });
       }
     }
     return out;
-  }, [activeConv]);
+  }, [activeConv, activeLaneEntry]);
 
   const allMessages = useMemo(
     () => activeConv?.segments.flatMap((s) => s.messages) ?? [],
@@ -211,17 +257,22 @@ export function TraceView({
     return map;
   }, [allMessages]);
 
-  // Map msg_ref -> Diagnostics
+  // Map msg_ref (and conv_id:msg_ref for virtual lanes) -> Diagnostics
   const diagsByRef = useMemo(() => {
     const map: Record<string, Diagnostic[]> = {};
     for (const d of ir.diagnostics) {
-      if (d.msg_ref && (!d.conv_id || d.conv_id === activeConv?.id)) {
+      if (!d.msg_ref) continue;
+      if (activeLaneEntry) {
+        const key = d.conv_id ? `${d.conv_id}:${d.msg_ref}` : d.msg_ref;
+        if (!map[key]) map[key] = [];
+        map[key].push(d);
+      } else if (!d.conv_id || d.conv_id === activeConv?.id) {
         if (!map[d.msg_ref]) map[d.msg_ref] = [];
         map[d.msg_ref].push(d);
       }
     }
     return map;
-  }, [ir.diagnostics, activeConv]);
+  }, [ir.diagnostics, activeConv, activeLaneEntry]);
 
   // Build searchable corpus lazily when ⌘F is open or a findQuery is active,
   // avoiding repeated JSON.stringify across hundreds of messages on every keystroke.
@@ -265,9 +316,9 @@ export function TraceView({
 
   const handleRowJumpToMsg = useCallback(
     (ref: string) => {
-      onJumpToRef(ref, resolvedConvId);
+      onJumpToRef(ref, activeLaneEntry ? undefined : resolvedConvId);
     },
-    [onJumpToRef, resolvedConvId]
+    [onJumpToRef, resolvedConvId, activeLaneEntry]
   );
 
   const handleRowJumpSubagent = useCallback(
@@ -275,14 +326,17 @@ export function TraceView({
       const target =
         (subConvId && ir.conversations.find((c) => c.id === subConvId)) ||
         ir.conversations.find((c) => !c.is_main);
-      if (target) onSelectConv(target.id);
+      if (target) {
+        onSelectLane?.(null);
+        onSelectConv(target.id);
+      }
     },
-    [ir.conversations, onSelectConv]
+    [ir.conversations, onSelectConv, onSelectLane]
   );
 
   useEffect(() => {
     setHitIdx(0);
-  }, [findQuery, activeConvId]);
+  }, [findQuery, activeConvId, activeLaneId]);
 
   useEffect(() => {
     if (findOpen) {
@@ -299,9 +353,12 @@ export function TraceView({
     listRef.current.scrollToRef(target, { forceCenter: Boolean(jumpTargetRef) });
   }, [jumpTargetRef, selectedRef, ir.summary.id, resolvedConvId]);
 
+  const isStatelessRunsConv = Boolean(activeConvAnnotation?.stateless_runs);
   const renderSegmentDivider = useCallback(
-    (seg: Segment) => <SegmentBoundaryDivider segment={seg} />,
-    []
+    (seg: Segment) => (
+      <SegmentBoundaryDivider segment={seg} statelessRuns={isStatelessRunsConv} />
+    ),
+    [isStatelessRunsConv]
   );
 
   const renderMessage = useCallback(
@@ -310,6 +367,9 @@ export function TraceView({
         pinnedTarget !== null &&
         pinnedTarget.conv_id === msg.conv_id &&
         pinnedTarget.msg_idx === msg.msg_idx;
+      const msgDiags = activeLaneEntry
+        ? diagsByRef[`${msg.conv_id}:${msg.ref}`] ?? diagsByRef[msg.ref] ?? EMPTY_DIAGNOSTICS
+        : diagsByRef[msg.ref] ?? EMPTY_DIAGNOSTICS;
 
       return (
         <MessageRow
@@ -318,7 +378,7 @@ export function TraceView({
           selected={selectedRef === msg.ref}
           isPinned={isPinned}
           isJumpTarget={jumpTargetRef === msg.ref}
-          diagnostics={diagsByRef[msg.ref] ?? EMPTY_DIAGNOSTICS}
+          diagnostics={msgDiags}
           toolCallToMsgRef={toolCallToMsgRef}
           searchQuery={effectiveSearchQuery}
           onToggleExpand={onToggleExpand}
@@ -331,6 +391,7 @@ export function TraceView({
     },
     [
       pinnedTarget,
+      activeLaneEntry,
       expandedRefs,
       selectedRef,
       jumpTargetRef,
@@ -350,7 +411,7 @@ export function TraceView({
     const wrapped = ((index % searchHits.length) + searchHits.length) % searchHits.length;
     setHitIdx(wrapped);
     const target = searchHits[wrapped].msg;
-    onJumpToRef(target.ref, activeConv.id);
+    onJumpToRef(target.ref, activeLaneEntry ? undefined : activeConv.id);
   };
 
   if (!activeConv) {
@@ -359,71 +420,83 @@ export function TraceView({
     );
   }
 
+  const activeRoleTag = activeLaneEntry?.lane.role_tag ?? activeConvAnnotation?.role_tag;
+  const activeTaskId = activeLaneEntry?.lane.task_id ?? activeConvAnnotation?.task_id;
+  const activeTitle = activeLaneEntry
+    ? activeLaneEntry.lane.title
+    : isCurated
+      ? activeConvAnnotation?.display_title || (activeConv.is_main ? t('mainConv') : activeConv.id)
+      : activeConv.is_main
+        ? t('mainConv')
+        : activeConv.title || activeConv.id;
+  const ActiveIcon = activeLaneEntry
+    ? activeLaneEntry.lane.mode === 'split'
+      ? Split
+      : Layers
+    : ir.conversations.length > 1
+      ? GitBranch
+      : Layers;
+
   return (
     <div className="flex flex-col h-full min-h-0">
-      {/* Sub-toolbar: Conversations breadcrumb + Controls + Pin badge */}
-      <div className="px-4 py-2 border-b border-[var(--pt-border)] bg-[var(--pt-surface)] flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-          {ir.conversations.length > 1 ? (
-            <div className="flex flex-wrap items-center gap-1">
-              <GitBranch className="w-3.5 h-3.5 text-indigo-500 mr-0.5" />
-              {ir.conversations.map((conv) => {
-                const isActive = conv.id === activeConv.id;
-                return (
-                  <button
-                    key={conv.id}
-                    type="button"
-                    onClick={() => onSelectConv(conv.id)}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-medium border transition cursor-pointer ${
-                      isActive
-                        ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
-                        : 'bg-[var(--pt-surface-2)] text-[var(--pt-text-secondary)] border-[var(--pt-border)] hover:border-[var(--pt-border-strong)]'
-                    }`}
-                  >
-                    <span>{conv.is_main ? t('mainConv') : conv.id}</span>
-                    <span
-                      className={`px-1 py-0 rounded text-[10px] font-mono tabular-nums ${
-                        isActive ? 'bg-white/20 text-white' : 'bg-[var(--pt-surface-3)] text-[var(--pt-text-muted)]'
-                      }`}
-                    >
-                      {conv.message_count}
-                    </span>
-                  </button>
-                );
-              })}
+      {/* Compact Single-Line Active Session Bar (full session/lane list lives in Left Sidebar) */}
+      <div className="px-4 py-1.5 border-b border-[var(--pt-border)] bg-[var(--pt-surface)] flex items-center justify-between gap-2 shrink-0 min-h-[38px]">
+        <div className="flex items-center gap-2 min-w-0">
+          <ActiveIcon
+            className={`w-3.5 h-3.5 shrink-0 ${
+              activeLaneEntry
+                ? 'text-violet-600 dark:text-violet-400'
+                : 'text-blue-600 dark:text-blue-400'
+            }`}
+          />
+          <span
+            className="text-[12.5px] font-semibold text-[var(--pt-text)] truncate"
+            title={activeTitle}
+          >
+            {activeTitle}
+          </span>
+          {activeRoleTag && (
+            <span
+              className={`px-1.5 py-0 rounded border text-[10px] font-semibold shrink-0 ${getRoleTagClasses(
+                activeRoleTag
+              )}`}
+            >
+              {activeRoleTag}
+            </span>
+          )}
+          {activeTaskId && (
+            <span className="hidden sm:inline px-1.5 py-0 rounded bg-[var(--pt-surface-3)] font-mono text-[10px] text-[var(--pt-text-muted)] shrink-0">
+              {activeTaskId}
+            </span>
+          )}
+          <span className="text-[11px] font-mono text-[var(--pt-text-muted)] tabular-nums shrink-0">
+            ({allMessages.length} {t('messages')})
+          </span>
 
-              {/* Spawn / Collect Anchor Links when viewing a subagent */}
-              {!activeConv.is_main && activeConv.parent_conv_id && (
-                <div className="flex items-center gap-1.5 ml-2 pl-2 border-l border-[var(--pt-border)] text-[11px]">
-                  {activeConv.spawn_msg_ref && (
-                    <button
-                      type="button"
-                      onClick={() => onJumpToRef(activeConv.spawn_msg_ref!, activeConv.parent_conv_id)}
-                      className="px-1.5 py-0.5 rounded bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20 font-mono transition cursor-pointer"
-                    >
-                      #{t('spawnAnchor')} {activeConv.spawn_msg_ref}
-                    </button>
-                  )}
-                  <span className="text-[var(--pt-text-muted)]">→</span>
-                  {activeConv.collect_msg_ref && (
-                    <button
-                      type="button"
-                      onClick={() => onJumpToRef(activeConv.collect_msg_ref!, activeConv.parent_conv_id)}
-                      className="px-1.5 py-0.5 rounded bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20 font-mono transition cursor-pointer"
-                    >
-                      #{t('collectAnchor')} {activeConv.collect_msg_ref}
-                    </button>
-                  )}
-                </div>
+          {/* Spawn / Collect Anchor Links when viewing a raw subagent */}
+          {!activeLaneEntry && !activeConv.is_main && activeConv.parent_conv_id && (
+            <div className="hidden md:flex items-center gap-1 ml-1 pl-2 border-l border-[var(--pt-border)] text-[10.5px] shrink-0">
+              {activeConv.spawn_msg_ref && (
+                <button
+                  type="button"
+                  onClick={() => onJumpToRef(activeConv.spawn_msg_ref!, activeConv.parent_conv_id)}
+                  className="px-1.5 py-0.5 rounded bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20 font-mono transition cursor-pointer"
+                >
+                  #{t('spawnAnchor')} {activeConv.spawn_msg_ref}
+                </button>
               )}
-            </div>
-          ) : (
-            <div className="flex items-center gap-2 text-[12px] text-[var(--pt-text-secondary)]">
-              <Layers className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-              <span className="font-semibold text-[var(--pt-text)]">{activeConv.title}</span>
-              <span className="text-[11px] font-mono text-[var(--pt-text-muted)] tabular-nums">
-                ({allMessages.length} {t('messages')})
-              </span>
+              {activeConv.collect_msg_ref && (
+                <>
+                  <span className="text-[var(--pt-text-muted)]">→</span>
+                  <button
+                    type="button"
+                    onClick={() => onJumpToRef(activeConv.collect_msg_ref!, activeConv.parent_conv_id)}
+                    className="px-1.5 py-0.5 rounded bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20 font-mono transition cursor-pointer"
+                  >
+                    #{t('collectAnchor')} {activeConv.collect_msg_ref}
+                  </button>
+                </>
+              )}
             </div>
           )}
 
@@ -443,7 +516,7 @@ export function TraceView({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => onFindOpenChange(!findOpen)}
@@ -476,6 +549,29 @@ export function TraceView({
           </button>
         </div>
       </div>
+
+      {/* Compact Collapsible AI Curation Panel (Summary, Milestones, Chapters, Topology) */}
+      {isCurated && curation && (
+        <CurationPanel
+          key={curation.trial_id}
+          curation={curation}
+          ir={ir}
+          activeConvId={activeConvId}
+          activeLaneId={activeLaneId}
+          onSelectConv={(cid) => {
+            onSelectLane?.(null);
+            onSelectConv(cid);
+          }}
+          onSelectLane={(lid) => onSelectLane?.(lid)}
+          onJumpToEvidenceRef={(ref, fallbackConvId, fallbackMsgRef) => {
+            if (onJumpToEvidenceRef) {
+              onJumpToEvidenceRef(ref, fallbackConvId, fallbackMsgRef);
+            } else if (fallbackMsgRef) {
+              onJumpToRef(fallbackMsgRef, fallbackConvId);
+            }
+          }}
+        />
+      )}
 
       {/* In-Record Cross-Collapsed Find Bar (⌘F) */}
       {findOpen && (
@@ -555,11 +651,11 @@ export function TraceView({
             <div className="mt-2 max-h-44 overflow-y-auto rounded-md border border-[var(--pt-border)] bg-[var(--pt-surface)] divide-y divide-[var(--pt-border)]">
               {searchHits.map((hit, i) => (
                 <button
-                  key={hit.msg.ref}
+                  key={activeLaneEntry ? `${hit.msg.conv_id}:${hit.msg.ref}` : hit.msg.ref}
                   type="button"
                   onClick={() => {
                     setHitIdx(i);
-                    onJumpToRef(hit.msg.ref, activeConv.id);
+                    onJumpToRef(hit.msg.ref, activeLaneEntry ? undefined : activeConv.id);
                   }}
                   className={`w-full px-3 py-1.5 text-left flex items-center gap-2 text-[11.5px] hover:bg-[var(--pt-accent-soft)] transition cursor-pointer ${
                     i === hitIdx ? 'bg-[var(--pt-accent-soft)]' : ''
@@ -584,15 +680,21 @@ export function TraceView({
 
       {/* Message Stream (variable-height virtualized when > 80 items) */}
       <div className="relative flex-1 flex flex-col min-h-0">
-        <VirtualMessageList
-          ref={listRef}
-          items={streamItems}
-          resetKey={convKey}
-          expandedRefs={expandedRefs}
-          renderSegmentDivider={renderSegmentDivider}
-          renderMessage={renderMessage}
-          onNearBottomChange={handleNearBottomChange}
-        />
+        {activeLaneEntry && streamItems.length === 0 ? (
+          <div className="flex-1 flex items-center justify-center p-8 text-[12.5px] text-[var(--pt-text-muted)]">
+            {t('curationLaneEmpty')}
+          </div>
+        ) : (
+          <VirtualMessageList
+            ref={listRef}
+            items={streamItems}
+            resetKey={convKey}
+            expandedRefs={expandedRefs}
+            renderSegmentDivider={renderSegmentDivider}
+            renderMessage={renderMessage}
+            onNearBottomChange={handleNearBottomChange}
+          />
+        )}
 
         {(pendingNewTurns > 0 || pendingNewMsgs > 0) && (
           <button
@@ -614,7 +716,13 @@ export function TraceView({
   );
 }
 
-function SegmentBoundaryDivider({ segment }: { segment: Segment }) {
+function SegmentBoundaryDivider({
+  segment,
+  statelessRuns = false,
+}: {
+  segment: Segment;
+  statelessRuns?: boolean;
+}) {
   const { t } = useI18n();
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [prefixOpen, setPrefixOpen] = useState(false);
@@ -623,17 +731,35 @@ function SegmentBoundaryDivider({ segment }: { segment: Segment }) {
   const isToolset = segment.boundary_kind === 'toolset_change';
 
   return (
-    <div className="rounded-lg border border-dashed border-amber-500/45 bg-amber-500/6 dark:bg-amber-500/10 px-3 py-2">
+    <div
+      className={`rounded-lg border border-dashed px-3 py-2 ${
+        statelessRuns
+          ? 'border-sky-500/40 bg-sky-500/6 dark:bg-sky-500/10'
+          : 'border-amber-500/45 bg-amber-500/6 dark:bg-amber-500/10'
+      }`}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-800 dark:text-amber-200 font-semibold">
-            {isCompaction ? <Zap className="w-3.5 h-3.5" /> : <ArrowLeftRight className="w-3.5 h-3.5" />}
+          <span
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-semibold ${
+              statelessRuns
+                ? 'bg-sky-500/20 text-sky-800 dark:text-sky-200'
+                : 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
+            }`}
+          >
+            {isCompaction && !statelessRuns ? (
+              <Zap className="w-3.5 h-3.5" />
+            ) : (
+              <ArrowLeftRight className="w-3.5 h-3.5" />
+            )}
             Segment {segment.index}:{' '}
-            {isCompaction
-              ? t('compactionBoundary')
-              : isToolset
-                ? t('toolsetBoundary')
-                : t('contextUpdateBoundary')}
+            {statelessRuns
+              ? t('curationStatelessRuns')
+              : isCompaction
+                ? t('compactionBoundary')
+                : isToolset
+                  ? t('toolsetBoundary')
+                  : t('contextUpdateBoundary')}
           </span>
 
           {segment.tools_added?.map((tool) => (

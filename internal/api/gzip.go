@@ -66,7 +66,7 @@ func isPrecompressedPath(urlPath string) bool {
 }
 
 func isSSEPath(urlPath string) bool {
-	return strings.HasSuffix(urlPath, "/events")
+	return strings.HasSuffix(urlPath, "/events") || strings.HasSuffix(urlPath, "/ai/curate")
 }
 
 func isPrecompressedContentType(ct string) bool {

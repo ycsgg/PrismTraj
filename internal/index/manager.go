@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/prismtraj/prismtraj/internal/adapter"
+	"github.com/prismtraj/prismtraj/internal/curation"
 	"github.com/prismtraj/prismtraj/internal/diagnose"
 	"github.com/prismtraj/prismtraj/internal/export"
 	"github.com/prismtraj/prismtraj/internal/ir"
@@ -39,6 +40,7 @@ type Manager struct {
 	changes       map[string]*replay.ChangesReport
 	gzipCache     map[string]*trialGzipCache
 	searchEng     *search.Engine
+	curations     *curation.Store
 	watchMu       sync.Mutex
 	watchInterval time.Duration
 	watchers      map[string]*datasetWatcher
@@ -65,9 +67,18 @@ func NewManager(cacheDir string) (*Manager, error) {
 		changes:       make(map[string]*replay.ChangesReport),
 		gzipCache:     make(map[string]*trialGzipCache),
 		searchEng:     search.NewEngine(),
+		curations:     curation.NewStore(cacheDir),
 		watchInterval: 1500 * time.Millisecond,
 		watchers:      make(map[string]*datasetWatcher),
 	}, nil
+}
+
+// Curations returns the non-destructive AI view curation overlay store.
+func (m *Manager) Curations() *curation.Store {
+	if m == nil {
+		return nil
+	}
+	return m.curations
 }
 
 // MountPath loads a local file, directory, or .zip archive and registers all its trials.

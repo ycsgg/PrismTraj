@@ -6,6 +6,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -180,7 +182,14 @@ func parseCodexFile(path, datasetID, jobID string) (*ir.TrialRecord, error) {
 		switch recType {
 		case "session_meta":
 			if sid := firstNonEmpty(asString(payload["id"]), asString(payload["session_id"])); sid != "" {
-				sessionID = sid
+				// Codex forked rollouts copy parent session_meta.id into a new rollout filename.
+				// Keep sessionID only when it matches the filename (or filename is generic);
+				// otherwise keep unique baseName so forks never shadow the parent session.
+				if strings.Contains(baseName, sid) || !strings.HasPrefix(baseName, "rollout-") {
+					sessionID = sid
+				} else {
+					sessionID = baseName
+				}
 			}
 			if c := asString(payload["cwd"]); c != "" {
 				cwd = c
@@ -347,7 +356,7 @@ func parseCodexFile(path, datasetID, jobID string) (*ir.TrialRecord, error) {
 				inAssistantTurn = false
 				callID := firstNonEmpty(asString(payload["call_id"]), asString(payload["id"]))
 				output := extractAnyText(payload["output"])
-				isErr := strings.Contains(output, "Exit code: 1") || strings.Contains(output, "exit_code: 1") || strings.Contains(strings.ToLower(output), "error:")
+				isErr := isCodexToolOutputError(output)
 				if isErr {
 					toolErrors++
 				}
@@ -531,6 +540,35 @@ func parseCodexFile(path, datasetID, jobID string) (*ir.TrialRecord, error) {
 		RawRecords: rawRecords,
 		RawFile:    path,
 	}, nil
+}
+
+var codexExitCodeRe = regexp.MustCompile(`(?im)(?:^Process exited with code\s+(-?\d+)|^Exit code:\s*(-?\d+)|"exit_code"\s*:\s*(-?\d+)|\bexit_code:\s*(-?\d+))`)
+
+// isCodexToolOutputError checks explicit exit code headers first so zero-exit stdout
+// containing source code strings like "except OSError:" is never misflagged as a tool error.
+func isCodexToolOutputError(output string) bool {
+	if m := codexExitCodeRe.FindStringSubmatch(output); len(m) > 0 {
+		for _, sub := range m[1:] {
+			if sub == "" {
+				continue
+			}
+			if code, err := strconv.Atoi(sub); err == nil {
+				return code != 0
+			}
+		}
+	}
+	lower := strings.ToLower(output)
+	if strings.Contains(lower, "command timed out") || strings.Contains(lower, "traceback (most recent call last)") {
+		return true
+	}
+	// Only treat "error:" as a fallback error if it appears at the start of a line (not inside code).
+	for _, ln := range strings.Split(lower, "\n") {
+		tr := strings.TrimSpace(ln)
+		if strings.HasPrefix(tr, "error:") || strings.HasPrefix(tr, "fatal:") {
+			return true
+		}
+	}
+	return false
 }
 
 func parseCodexContentBlocks(raw any, baseDir string) []ir.ContentBlock {

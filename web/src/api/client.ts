@@ -1,4 +1,7 @@
 import type {
+  AICurateEvent,
+  AICurateRequest,
+  AIServerConfig,
   ChangesReport,
   DatasetSingleResponse,
   DatasetSummary,
@@ -6,6 +9,7 @@ import type {
   DatasetTrialsResponse,
   HealthResponse,
   TimelineReport,
+  TrialCurationResponse,
   TrialIR,
   TrialIssuesResponse,
   TrialRawResponse,
@@ -112,6 +116,107 @@ class PrismTrajClient {
 
   async getTrialRaw(trialId: string): Promise<TrialRawResponse> {
     return this.fetchJson<TrialRawResponse>(`/api/v1/trials/${encodeURIComponent(trialId)}/raw`);
+  }
+
+  async getTrialCuration(trialId: string): Promise<TrialCurationResponse> {
+    return this.fetchJson<TrialCurationResponse>(
+      `/api/v1/trials/${encodeURIComponent(trialId)}/curation`
+    );
+  }
+
+  async deleteTrialCuration(trialId: string): Promise<{ trial_id: string; reset: boolean }> {
+    return this.fetchJson<{ trial_id: string; reset: boolean }>(
+      `/api/v1/trials/${encodeURIComponent(trialId)}/curation`,
+      { method: 'DELETE' }
+    );
+  }
+
+  async getAIConfig(): Promise<AIServerConfig> {
+    return this.fetchJson<AIServerConfig>('/api/v1/ai/config');
+  }
+
+  async streamTrialAICurate(
+    trialId: string,
+    req: AICurateRequest,
+    onEvent: (ev: AICurateEvent) => void,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const res = await fetch(`/api/v1/trials/${encodeURIComponent(trialId)}/ai/curate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify(req),
+      signal,
+    });
+    if (!res.ok) {
+      let detail = `${res.status} ${res.statusText}`;
+      try {
+        const body = await res.json();
+        if (body?.error) detail = body.error;
+      } catch {
+        try {
+          const text = await res.text();
+          if (text.trim()) detail = text.trim();
+        } catch {
+          // ignore
+        }
+      }
+      throw new Error(detail);
+    }
+
+    const reader = res.body?.getReader();
+    if (!reader) {
+      throw new Error('Response body is not readable');
+    }
+
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+
+    const processFrame = (rawFrame: string) => {
+      const normalized = rawFrame.replace(/\r\n/g, '\n').trim();
+      if (!normalized) return;
+      const dataLines: string[] = [];
+      for (const line of normalized.split('\n')) {
+        if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length === 0) return;
+      const payload = dataLines.join('\n').trim();
+      if (!payload) return;
+      try {
+        const parsed = JSON.parse(payload) as AICurateEvent;
+        if (parsed && typeof parsed.type === 'string') {
+          onEvent(parsed);
+        }
+      } catch {
+        // ignore malformed SSE chunk
+      }
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        buffer = buffer.replace(/\r\n/g, '\n');
+        let sepIdx = buffer.indexOf('\n\n');
+        while (sepIdx !== -1) {
+          const frame = buffer.slice(0, sepIdx);
+          buffer = buffer.slice(sepIdx + 2);
+          processFrame(frame);
+          sepIdx = buffer.indexOf('\n\n');
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        processFrame(buffer);
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
 
   async downloadPerfettoTrace(trialId: string): Promise<void> {

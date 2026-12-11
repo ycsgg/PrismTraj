@@ -748,6 +748,56 @@ type assistantTurnSig struct {
 	tools []string
 }
 
+// NormalizeSemanticAction maps harness-specific tool names (e.g. Bash vs exec_command vs run_command)
+// to harness-agnostic semantic action signatures so cross-harness A/B divergence stays meaningful.
+func NormalizeSemanticAction(b ir.ContentBlock) string {
+	name := strings.TrimSpace(b.ToolName)
+	if name == "" {
+		return ""
+	}
+	low := strings.ToLower(name)
+	switch low {
+	case "bash", "exec_command", "shell", "shell_command", "run_command", "command_exec", "terminal", "write_stdin":
+		cmd := ExtractShellCommand(b.ToolInput, b.ToolInputRaw)
+		if cmd != "" {
+			if parsed := ParseShellCommands(cmd).Commands; len(parsed) > 0 {
+				for _, p := range parsed {
+					if !p.IsGlue {
+						return "shell:" + p.Command
+					}
+				}
+				return "shell:" + parsed[0].Command
+			}
+		}
+		return "shell"
+	case "read", "read_file", "view_file", "cat":
+		return "read"
+	case "write", "write_file", "write_to_file", "create_file":
+		return "write"
+	case "edit", "edit_file", "replace_file_content", "multi_replace_file_content", "apply_patch", "str_replace_editor":
+		return "edit"
+	case "grep", "grep_search", "glob", "find_by_name", "rg", "search_files":
+		return "search"
+	case "websearch", "web_search", "search_web", "webfetch", "fetch_url":
+		return "web"
+	case "task", "agent", "invoke_subagent", "subagent":
+		return "subagent"
+	default:
+		return low
+	}
+}
+
+func extractShellCmdString(b ir.ContentBlock) string {
+	if m, ok := b.ToolInput.(map[string]any); ok {
+		for _, k := range []string{"command", "CommandLine", "cmd", "script"} {
+			if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
 func extractMainAssistantTurns(rec *ir.TrialRecord) []assistantTurnSig {
 	if rec == nil || rec.IR == nil || len(rec.IR.Conversations) == 0 {
 		return nil
@@ -762,7 +812,7 @@ func extractMainAssistantTurns(rec *ir.TrialRecord) []assistantTurnSig {
 			var tools []string
 			for _, b := range m.Blocks {
 				if b.Type == "tool_use" && b.ToolName != "" {
-					tools = append(tools, b.ToolName)
+					tools = append(tools, NormalizeSemanticAction(b))
 				}
 			}
 			out = append(out, assistantTurnSig{ref: m.Ref, tools: tools})

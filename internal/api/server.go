@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -15,7 +16,9 @@ import (
 	"github.com/prismtraj/prismtraj/internal/export"
 	"github.com/prismtraj/prismtraj/internal/index"
 	"github.com/prismtraj/prismtraj/internal/ir"
+	"github.com/prismtraj/prismtraj/internal/mcp"
 	"github.com/prismtraj/prismtraj/internal/timeline"
+	"github.com/prismtraj/prismtraj/internal/tools"
 	"github.com/prismtraj/prismtraj/internal/webembed"
 )
 
@@ -25,12 +28,14 @@ const (
 	maxUploadBytes   = 512 << 20 // 512 MiB for archive uploads
 )
 
-// Server exposes the PrismTraj REST API and embedded React SPA.
+// Server exposes the PrismTraj REST API, Streamable HTTP MCP, and embedded React SPA.
 type Server struct {
-	mgr     *index.Manager
-	mux     *http.ServeMux
-	webFS   fs.FS
-	version string
+	mgr      *index.Manager
+	registry *tools.Registry
+	mcpSrv   *mcp.Server
+	mux      *http.ServeMux
+	webFS    fs.FS
+	version  string
 }
 
 // NewServer constructs an HTTP handler wired to mgr and the embedded web dist.
@@ -39,11 +44,14 @@ func NewServer(mgr *index.Manager) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load embedded web dist: %w", err)
 	}
+	reg := tools.NewRegistry(mgr)
 	s := &Server{
-		mgr:     mgr,
-		mux:     http.NewServeMux(),
-		webFS:   distFS,
-		version: Version,
+		mgr:      mgr,
+		registry: reg,
+		mcpSrv:   mcp.NewInteractiveServer(reg, Version),
+		mux:      http.NewServeMux(),
+		webFS:    distFS,
+		version:  Version,
 	}
 	s.registerRoutes()
 	return s, nil
@@ -78,6 +86,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/trials/{id}/perfetto.json", s.handleTrialPerfetto)
 	s.mux.HandleFunc("GET /api/v1/trials/{id}/issues", s.handleTrialIssues)
 	s.mux.HandleFunc("GET /api/v1/trials/{id}/raw", s.handleTrialRaw)
+	s.mux.HandleFunc("GET /api/v1/trials/{id}/curation", s.handleGetTrialCuration)
+	s.mux.HandleFunc("DELETE /api/v1/trials/{id}/curation", s.handleDeleteTrialCuration)
+	s.mux.HandleFunc("GET /api/v1/ai/config", s.handleAIConfig)
+	s.mux.HandleFunc("POST /api/v1/trials/{id}/ai/curate", s.handleTrialAICurate)
 
 	s.mux.HandleFunc("POST /api/v1/search", s.handleSearchPost)
 	s.mux.HandleFunc("GET /api/v1/search", s.handleSearchGet)
@@ -85,6 +97,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/analytics/pareto", s.handleAnalyticsPareto)
 	s.mux.HandleFunc("POST /api/v1/analytics/ab-compare", s.handleAnalyticsABCompare)
 	s.mux.HandleFunc("POST /api/v1/analytics/funnel", s.handleAnalyticsFunnel)
+
+	// Single-source AI analysis tools (read-only scope) + Streamable HTTP MCP endpoint
+	s.mux.HandleFunc("GET /api/v1/tools", s.handleListTools)
+	s.mux.HandleFunc("POST /api/v1/tools/{name}", s.handleCallTool)
+	s.mux.Handle("POST /mcp", s.mcpSrv)
 
 	// Embedded SPA static files + fallback
 	s.mux.HandleFunc("/", s.handleSPA)
@@ -483,6 +500,101 @@ func (s *Server) handleTrialRaw(w http.ResponseWriter, r *http.Request) {
 		"offset":      offset,
 		"limit":       limit,
 		"records":     records[offset:end],
+	})
+}
+
+func (s *Server) handleListTools(w http.ResponseWriter, r *http.Request) {
+	scopes := tools.ReadAndCurateScopes()
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("scope")), "read") {
+		scopes = tools.ReadOnlyScopes()
+	}
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	switch format {
+	case "mcp":
+		writeJSON(w, http.StatusOK, map[string]any{
+			"format":        "mcp",
+			"scope":         "read+curate",
+			"mcp_endpoint":  "POST /mcp",
+			"call_endpoint": "POST /api/v1/tools/{name}",
+			"tools":         s.registry.MCPTools(scopes),
+		})
+	case "openai":
+		writeJSON(w, http.StatusOK, map[string]any{
+			"format":        "openai",
+			"scope":         "read+curate",
+			"call_endpoint": "POST /api/v1/tools/{name}",
+			"tools":         s.registry.OpenAITools(scopes),
+		})
+	case "anthropic":
+		writeJSON(w, http.StatusOK, map[string]any{
+			"format":        "anthropic",
+			"scope":         "read+curate",
+			"call_endpoint": "POST /api/v1/tools/{name}",
+			"tools":         s.registry.AnthropicTools(scopes),
+		})
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"format":        "native",
+			"scope":         "read+curate",
+			"mcp_endpoint":  "POST /mcp",
+			"call_endpoint": "POST /api/v1/tools/{name}",
+			"tools":         s.registry.Specs(scopes),
+		})
+	}
+}
+
+func (s *Server) handleCallTool(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.PathValue("name"))
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "read request body: "+err.Error())
+		return
+	}
+	res := s.registry.Call(name, json.RawMessage(rawBody), tools.ReadAndCurateScopes())
+	if res.IsError {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": res.ErrorText,
+			"meta":  res.Meta,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": res.Data,
+		"meta": res.Meta,
+	})
+}
+
+func (s *Server) handleGetTrialCuration(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, ok := s.mgr.GetTrial(id); !ok {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("trial %q not found", id))
+		return
+	}
+	cur, ok := s.mgr.Curations().Get(id)
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"trial_id":     id,
+			"has_curation": false,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"trial_id":     id,
+		"has_curation": true,
+		"curation":     cur,
+	})
+}
+
+func (s *Server) handleDeleteTrialCuration(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.mgr.Curations().Delete(id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"trial_id": id,
+		"reset":    true,
 	})
 }
 

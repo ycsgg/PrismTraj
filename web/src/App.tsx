@@ -18,13 +18,14 @@ import type {
   ChangesReport,
   DatasetLiveEvent,
   DatasetSummary,
-  FileTreeNode,
   Message,
   PinnedTarget,
   TimelineReport,
+  TrialCuration,
   TrialIR,
   TrialRawResponse,
   TrialSummary,
+  ViewCurationMode,
 } from './types/traj';
 import type {
   ABTaskPair,
@@ -42,10 +43,12 @@ import {
   formatTokens,
   getStatusClasses,
 } from './utils/format';
+import { buildVirtualLaneConversation, parseEvidenceRef } from './utils/curation';
 import { TopBar } from './components/TopBar';
 import { LeftSidebar } from './components/LeftSidebar';
 import { TraceView } from './components/TraceView';
 import { RightSummaryPanel } from './components/RightSummaryPanel';
+import { AICurateControl } from './components/AICurateControl';
 import { RawJsonContent, RawJsonModal } from './components/RawJsonModal';
 import { DatasetModal } from './components/DatasetModal';
 
@@ -129,7 +132,6 @@ function PrismTrajApp() {
   const [trials, setTrials] = useState<TrialSummary[]>([]);
   const [trialsDatasetId, setTrialsDatasetId] = useState<string | null>(null);
   const [filteredTrialIds, setFilteredTrialIds] = useState<string[]>([]);
-  const [tree, setTree] = useState<FileTreeNode | null>(null);
   const [activeTrialId, setActiveTrialId] = useState<string | null>(initialUrl.current.trial);
 
   // Live Auto-Refresh State & Refs
@@ -150,6 +152,11 @@ function PrismTrajApp() {
   const [loadingChanges, setLoadingChanges] = useState(false);
   const [focusChangePath, setFocusChangePath] = useState<string | null>(null);
   const [raw, setRaw] = useState<TrialRawResponse | null>(null);
+  const [curation, setCuration] = useState<TrialCuration | null>(null);
+  const [viewCurationMode, setViewCurationMode] = useState<ViewCurationMode>('raw');
+  const [activeLaneId, setActiveLaneId] = useState<string | null>(null);
+  const curationRef = useRef<TrialCuration | null>(null);
+  curationRef.current = curation;
   const [loadingTrial, setLoadingTrial] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
   const [reloadingDatasetId, setReloadingDatasetId] = useState<string | null>(null);
@@ -235,12 +242,14 @@ function PrismTrajApp() {
       setActiveDatasetId(null);
       setTrials([]);
       setTrialsDatasetId(null);
-      setTree(null);
       setActiveTrialId(null);
       setIr(null);
       setTimeline(null);
       setChanges(null);
       setRaw(null);
+      setCuration(null);
+      setViewCurationMode('raw');
+      setActiveLaneId(null);
       return;
     }
     const targetId =
@@ -276,7 +285,6 @@ function PrismTrajApp() {
         if (cancelled) return;
         setTrials(res.trials);
         setTrialsDatasetId(activeDatasetId);
-        setTree(res.tree);
         const pendingTid = pendingJumpRef.current?.trialId;
         const preferredTrial =
           (pendingTid && res.trials.some((tr) => tr.id === pendingTid) ? pendingTid : null) ??
@@ -293,7 +301,6 @@ function PrismTrajApp() {
         if (!cancelled) {
           setTrials([]);
           setTrialsDatasetId(null);
-          setTree(null);
         }
       }
     })();
@@ -311,30 +318,43 @@ function PrismTrajApp() {
       setTimeline(null);
       setChanges(null);
       setRaw(null);
+      setCuration(null);
+      setViewCurationMode('raw');
+      setActiveLaneId(null);
       return;
     }
     let cancelled = false;
     setLoadingTrial(true);
     (async () => {
       try {
-        const [irData, tlData, rawData] = await Promise.all([
+        const [irData, tlData, rawData, curData] = await Promise.all([
           apiClient.getTrialIR(activeTrialId),
           apiClient.getTrialTimeline(activeTrialId).catch(() => null),
           apiClient.getTrialRaw(activeTrialId).catch(() => null),
+          apiClient.getTrialCuration(activeTrialId).catch(() => null),
         ]);
         if (cancelled) return;
+        const nextCur = curData?.has_curation && curData.curation ? curData.curation : null;
         setIr(irData);
         setTimeline(tlData);
         setRaw(rawData);
+        setCuration(nextCur);
+        setViewCurationMode(nextCur ? 'curated' : 'raw');
+        setActiveLaneId(null);
 
         // Apply Pending Search Hit Jump first, then Cross-Trial Pin, then URL deep-link, else smart default expansion
         const mainConv = irData.conversations.find((c) => c.is_main) ?? irData.conversations[0];
+        const logicalMainConv = nextCur?.logical_main_conv_id
+          ? irData.conversations.find((c) => c.id === nextCur.logical_main_conv_id)
+          : undefined;
+        const defaultConv = logicalMainConv ?? mainConv;
+
         const pendingJump = pendingJumpRef.current;
         if (pendingJump && pendingJump.trialId === activeTrialId) {
           const targetConv =
             (pendingJump.convId &&
               irData.conversations.find((c) => c.id === pendingJump.convId)) ||
-            mainConv;
+            defaultConv;
           if (targetConv) setActiveConvId(targetConv.id);
           if (pendingJump.msgRef) {
             setExpandedRefs(new Set([pendingJump.msgRef]));
@@ -349,7 +369,7 @@ function PrismTrajApp() {
         } else if (pinnedTargetRef.current) {
           const activePin = pinnedTargetRef.current;
           const targetConv =
-            irData.conversations.find((c) => c.id === activePin.conv_id) ?? mainConv;
+            irData.conversations.find((c) => c.id === activePin.conv_id) ?? defaultConv;
           const convMsgs = targetConv?.segments.flatMap((s) => s.messages) ?? [];
           const match = convMsgs.find((m) => m.msg_idx === activePin.msg_idx);
           if (targetConv) setActiveConvId(targetConv.id);
@@ -367,15 +387,26 @@ function PrismTrajApp() {
           const targetConv =
             (initialUrl.current.conv &&
               irData.conversations.find((c) => c.id === initialUrl.current.conv)) ||
-            mainConv;
+            defaultConv;
           if (targetConv) setActiveConvId(targetConv.id);
           setExpandedRefs(new Set([deepLinkRef]));
           setSelectedRef(deepLinkRef);
           setJumpTargetRef(deepLinkRef);
           setTimeout(() => setJumpTargetRef(null), 950);
           initialUrl.current.at = null;
+          initialUrl.current.conv = null;
         } else {
-          if (mainConv) setActiveConvId(mainConv.id);
+          const explicitConv =
+            initialUrl.current.conv &&
+            (!initialUrl.current.trial || initialUrl.current.trial === activeTrialId)
+              ? irData.conversations.find((c) => c.id === initialUrl.current.conv)
+              : undefined;
+          if (explicitConv) {
+            setActiveConvId(explicitConv.id);
+            initialUrl.current.conv = null;
+          } else if (defaultConv) {
+            setActiveConvId(defaultConv.id);
+          }
           setExpandedRefs(new Set());
           setSelectedRef(null);
         }
@@ -444,6 +475,7 @@ function PrismTrajApp() {
         let freshTl: TimelineReport | null | undefined = undefined;
         let freshChanges: ChangesReport | null | undefined = undefined;
         let freshRaw: TrialRawResponse | null | undefined = undefined;
+        let freshCurRes: { has_curation: boolean; curation?: TrialCuration } | null = null;
         let needTimeline = false;
         let needChanges = false;
         let needRaw = false;
@@ -458,7 +490,7 @@ function PrismTrajApp() {
           if (!needChanges) staleTabsRef.current.add('changes');
           if (!needRaw) staleTabsRef.current.add('raw');
 
-          [freshIr, freshTl, freshChanges, freshRaw] = await Promise.all([
+          [freshIr, freshTl, freshChanges, freshRaw, freshCurRes] = await Promise.all([
             apiClient.getTrialIR(curTid).catch(() => null),
             needTimeline
               ? apiClient.getTrialTimeline(curTid).catch(() => null)
@@ -469,6 +501,7 @@ function PrismTrajApp() {
             needRaw
               ? apiClient.getTrialRaw(curTid).catch(() => null)
               : Promise.resolve(undefined),
+            apiClient.getTrialCuration(curTid).catch(() => null),
           ]);
 
           if (seq !== liveRefreshSeqRef.current || activeDatasetIdRef.current !== datasetId) {
@@ -479,7 +512,6 @@ function PrismTrajApp() {
         // Commit dataset, trial list, and active trial updates atomically in one React batch
         setTrials(trialsRes.trials);
         setTrialsDatasetId(datasetId);
-        setTree(trialsRes.tree);
         if (trialsRes.dataset) {
           const updatedDs = trialsRes.dataset;
           setDatasets((prev) => prev.map((d) => (d.id === updatedDs.id ? updatedDs : d)));
@@ -506,6 +538,18 @@ function PrismTrajApp() {
           if (needRaw && freshRaw !== undefined && freshRaw !== null) {
             staleTabsRef.current.delete('raw');
             setRaw(freshRaw);
+          }
+          if (freshCurRes) {
+            const nextCur =
+              freshCurRes.has_curation && freshCurRes.curation ? freshCurRes.curation : null;
+            const prevHadCur = Boolean(curationRef.current);
+            setCuration(nextCur);
+            if (!prevHadCur && nextCur) {
+              setViewCurationMode('curated');
+            } else if (prevHadCur && !nextCur) {
+              setViewCurationMode('raw');
+              setActiveLaneId(null);
+            }
           }
         }
 
@@ -792,17 +836,26 @@ function PrismTrajApp() {
     liveEnabled,
   ]);
 
-  // Active conversation messages list (for j/k navigation)
+  // Active conversation (or virtual lane) messages list (for j/k navigation & Expand All)
   const activeMessages = useMemo(() => {
     if (!ir) return [] as Message[];
+    if (viewCurationMode === 'curated' && activeLaneId && curation?.virtual_lanes) {
+      const lane = curation.virtual_lanes.find((l) => l.lane_id === activeLaneId);
+      if (lane) {
+        return buildVirtualLaneConversation(lane, ir).segments.flatMap((s) => s.messages);
+      }
+    }
     const conv = ir.conversations.find((c) => c.id === activeConvId) ?? ir.conversations[0];
     return conv?.segments.flatMap((s) => s.messages) ?? [];
-  }, [ir, activeConvId]);
+  }, [ir, activeConvId, activeLaneId, viewCurationMode, curation]);
 
   const jumpToMessageRef = useCallback(
     (ref: string, convId?: string) => {
-      if (convId && convId !== activeConvId) {
-        setActiveConvId(convId);
+      if (convId) {
+        setActiveLaneId(null);
+        if (convId !== activeConvId) {
+          setActiveConvId(convId);
+        }
       }
       setActiveTab('trace');
       setExpandedRefs((prev) => {
@@ -816,6 +869,101 @@ function PrismTrajApp() {
     },
     [activeConvId]
   );
+
+  const handleJumpToEvidenceRef = useCallback(
+    (ref: string, fallbackConvId?: string, fallbackMsgRef?: string) => {
+      const parsed = parseEvidenceRef(ref);
+      if (parsed?.kind === 'diff' && parsed.diffPath) {
+        setFocusChangePath(parsed.diffPath);
+        setActiveTab('changes');
+        return;
+      }
+
+      let targetConvId = parsed?.convId || fallbackConvId;
+      let targetMsgRef = parsed?.msgRef || fallbackMsgRef;
+
+      if (ir) {
+        // Resolve turn:<n> ref to the first message of that turn
+        if (parsed?.kind === 'turn' && parsed.turn !== undefined && !targetMsgRef) {
+          const preferredConv =
+            (targetConvId && ir.conversations.find((c) => c.id === targetConvId)) ||
+            (curation?.logical_main_conv_id &&
+              ir.conversations.find((c) => c.id === curation.logical_main_conv_id)) ||
+            ir.conversations.find((c) => c.id === activeConvId) ||
+            ir.conversations.find((c) => c.is_main) ||
+            ir.conversations[0];
+          const match = preferredConv?.segments
+            .flatMap((s) => s.messages)
+            .find((m) => m.turn === parsed.turn);
+          if (preferredConv && match) {
+            targetConvId = preferredConv.id;
+            targetMsgRef = match.ref;
+          }
+        }
+
+        // If convId wasn't explicitly specified, locate which conversation contains targetMsgRef
+        if (targetMsgRef && !targetConvId) {
+          const orderedConvs = [
+            ...(curation?.logical_main_conv_id
+              ? ir.conversations.filter((c) => c.id === curation.logical_main_conv_id)
+              : []),
+            ...ir.conversations.filter((c) => c.id === activeConvId),
+            ...ir.conversations,
+          ];
+          const seen = new Set<string>();
+          for (const c of orderedConvs) {
+            if (seen.has(c.id)) continue;
+            seen.add(c.id);
+            if (c.segments.some((s) => s.messages.some((m) => m.ref === targetMsgRef))) {
+              targetConvId = c.id;
+              break;
+            }
+          }
+        }
+      }
+
+      if (targetMsgRef) {
+        jumpToMessageRef(targetMsgRef, targetConvId);
+      } else if (targetConvId) {
+        setActiveLaneId(null);
+        setActiveConvId(targetConvId);
+        setActiveTab('trace');
+      }
+    },
+    [ir, curation, activeConvId, jumpToMessageRef]
+  );
+
+  const handleChangeViewCurationMode = useCallback((mode: ViewCurationMode) => {
+    setViewCurationMode(mode);
+    if (mode === 'raw') {
+      setActiveLaneId(null);
+    }
+  }, []);
+
+  const handleResetCuration = useCallback(async () => {
+    if (!activeTrialId) return;
+    try {
+      await apiClient.deleteTrialCuration(activeTrialId);
+      setCuration(null);
+      setViewCurationMode('raw');
+      setActiveLaneId(null);
+    } catch {
+      // ignore transient delete errors
+    }
+  }, [activeTrialId]);
+
+  const handleCurationLiveUpdate = useCallback((trialId: string, nextCur: TrialCuration) => {
+    if (activeTrialIdRef.current !== trialId) return;
+    setCuration(nextCur);
+    setViewCurationMode('curated');
+  }, []);
+
+  const handleSelectLane = useCallback((laneId: string | null) => {
+    setActiveLaneId(laneId);
+    if (laneId !== null) {
+      setActiveTab('trace');
+    }
+  }, []);
 
   const toggleExpand = useCallback((ref: string) => {
     setSelectedRef(ref);
@@ -1016,6 +1164,7 @@ function PrismTrajApp() {
         const mainConv = ir.conversations.find((c) => c.is_main) ?? ir.conversations[0];
         const targetConv =
           (hit.conv_id && ir.conversations.find((c) => c.id === hit.conv_id)) || mainConv;
+        setActiveLaneId(null);
         if (targetConv) setActiveConvId(targetConv.id);
         if (hit.msg_ref) {
           setExpandedRefs((prev) => {
@@ -1100,6 +1249,7 @@ function PrismTrajApp() {
 
   const handleSelectConvFromTrace = useCallback(
     (convId: string, jumpRef?: string) => {
+      setActiveLaneId(null);
       setActiveConvId(convId);
       if (jumpRef) jumpToMessageRef(jumpRef, convId);
     },
@@ -1107,6 +1257,7 @@ function PrismTrajApp() {
   );
 
   const handleSelectConvFromRight = useCallback((convId: string) => {
+    setActiveLaneId(null);
     setActiveConvId(convId);
     setActiveTab('trace');
   }, []);
@@ -1234,12 +1385,20 @@ function PrismTrajApp() {
         {sidebarOpen && (
           <LeftSidebar
             trials={trials}
-            tree={tree}
             activeTrialId={activeTrialId}
             width={sidebarWidth}
             onWidthChange={setSidebarWidth}
             onSelectTrial={handleSelectTrialFromSidebar}
             onFilteredTrialsChange={setFilteredTrialIds}
+            ir={ir}
+            activeConvId={activeConvId}
+            onSelectConv={handleSelectConvFromRight}
+            curation={curation}
+            viewCurationMode={viewCurationMode}
+            onChangeViewCurationMode={handleChangeViewCurationMode}
+            onResetCuration={handleResetCuration}
+            activeLaneId={activeLaneId}
+            onSelectLane={handleSelectLane}
           />
         )}
 
@@ -1331,79 +1490,89 @@ function PrismTrajApp() {
                       ))}
                   </div>
 
-                  {/* Primary Tabs: Trace | Changes | Timeline | Raw */}
-                  <div className="inline-flex rounded-lg border border-[var(--pt-border)] bg-[var(--pt-surface-2)] p-0.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('trace')}
-                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
-                        activeTab === 'trace'
-                          ? 'bg-blue-600 text-white shadow-xs'
-                          : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
-                      }`}
-                    >
-                      <MessageSquareText className="w-3.5 h-3.5" />
-                      {t('tabTrace')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('changes')}
-                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
-                        activeTab === 'changes'
-                          ? 'bg-blue-600 text-white shadow-xs'
-                          : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
-                      }`}
-                    >
-                      <FileDiff className="w-3.5 h-3.5" />
-                      {t('tabChanges')}
-                      {changes && changes.mutated_files > 0 && (
-                        <span
-                          className={`px-1.5 py-0 rounded-full font-mono text-[10px] tabular-nums ${
-                            activeTab === 'changes'
-                              ? 'bg-white/20 text-white'
-                              : 'bg-blue-500/12 text-blue-700 dark:text-blue-300'
-                          }`}
-                        >
-                          {changes.mutated_files}
-                        </span>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('timeline')}
-                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
-                        activeTab === 'timeline'
-                          ? 'bg-blue-600 text-white shadow-xs'
-                          : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
-                      }`}
-                    >
-                      <Clock className="w-3.5 h-3.5" />
-                      {t('tabTimeline')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('funnel')}
-                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
-                        activeTab === 'funnel'
-                          ? 'bg-blue-600 text-white shadow-xs'
-                          : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
-                      }`}
-                    >
-                      <Wrench className="w-3.5 h-3.5" />
-                      {t('tabFunnel')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('raw')}
-                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
-                        activeTab === 'raw'
-                          ? 'bg-blue-600 text-white shadow-xs'
-                          : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
-                      }`}
-                    >
-                      <Braces className="w-3.5 h-3.5" />
-                      {t('tabRaw')}
-                    </button>
+                  {/* Primary Tabs + One-Click AI Curation Trigger */}
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <div className="inline-flex rounded-lg border border-[var(--pt-border)] bg-[var(--pt-surface-2)] p-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('trace')}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+                          activeTab === 'trace'
+                            ? 'bg-blue-600 text-white shadow-xs'
+                            : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
+                        }`}
+                      >
+                        <MessageSquareText className="w-3.5 h-3.5" />
+                        {t('tabTrace')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('changes')}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+                          activeTab === 'changes'
+                            ? 'bg-blue-600 text-white shadow-xs'
+                            : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
+                        }`}
+                      >
+                        <FileDiff className="w-3.5 h-3.5" />
+                        {t('tabChanges')}
+                        {changes && changes.mutated_files > 0 && (
+                          <span
+                            className={`px-1.5 py-0 rounded-full font-mono text-[10px] tabular-nums ${
+                              activeTab === 'changes'
+                                ? 'bg-white/20 text-white'
+                                : 'bg-blue-500/12 text-blue-700 dark:text-blue-300'
+                            }`}
+                          >
+                            {changes.mutated_files}
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('timeline')}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+                          activeTab === 'timeline'
+                            ? 'bg-blue-600 text-white shadow-xs'
+                            : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
+                        }`}
+                      >
+                        <Clock className="w-3.5 h-3.5" />
+                        {t('tabTimeline')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('funnel')}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+                          activeTab === 'funnel'
+                            ? 'bg-blue-600 text-white shadow-xs'
+                            : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
+                        }`}
+                      >
+                        <Wrench className="w-3.5 h-3.5" />
+                        {t('tabFunnel')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('raw')}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-[12px] font-semibold transition cursor-pointer ${
+                          activeTab === 'raw'
+                            ? 'bg-blue-600 text-white shadow-xs'
+                            : 'text-[var(--pt-text-secondary)] hover:text-[var(--pt-text)]'
+                        }`}
+                      >
+                        <Braces className="w-3.5 h-3.5" />
+                        {t('tabRaw')}
+                      </button>
+                    </div>
+
+                    <AICurateControl
+                      trialId={ir.summary.id}
+                      trialName={ir.summary.name}
+                      curation={curation}
+                      onCurationLiveUpdate={handleCurationLiveUpdate}
+                      onResetCuration={handleResetCuration}
+                    />
                   </div>
                 </div>
 
@@ -1472,6 +1641,11 @@ function PrismTrajApp() {
                       onClearPin={() => setPinnedTarget(null)}
                       onOpenRaw={handleOpenRawFromRow}
                       onJumpToRef={jumpToMessageRef}
+                      curation={curation}
+                      viewCurationMode={viewCurationMode}
+                      activeLaneId={activeLaneId}
+                      onSelectLane={setActiveLaneId}
+                      onJumpToEvidenceRef={handleJumpToEvidenceRef}
                     />
                   )}
 
@@ -1531,8 +1705,12 @@ function PrismTrajApp() {
                       ir={ir}
                       changes={changes}
                       activeConvId={activeConvId}
+                      curation={curation}
+                      viewCurationMode={viewCurationMode}
+                      activeLaneId={activeLaneId}
                       onJumpToMsg={jumpToMessageRef}
                       onSelectConv={handleSelectConvFromRight}
+                      onSelectLane={handleSelectLane}
                       onOpenFileChange={handleOpenFileChangeFromRight}
                       onOpenChangesTab={handleOpenChangesTab}
                     />

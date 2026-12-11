@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -15,17 +15,30 @@ import {
   Info,
   FileDiff,
   ArrowRight,
+  Layers,
+  Split,
+  MessageSquare,
+  EyeOff,
 } from 'lucide-react';
-import type { ChangesReport, TrialIR } from '../types/traj';
+import type { ChangesReport, TrialCuration, TrialIR, ViewCurationMode } from '../types/traj';
 import { useI18n } from '../i18n';
 import { formatDuration, getStatusClasses } from '../utils/format';
+import {
+  buildUnifiedSessions,
+  getRoleTagClasses,
+  type UnifiedSessionItem,
+} from '../utils/curation';
 
 interface RightSummaryPanelProps {
   ir: TrialIR;
   changes?: ChangesReport | null;
   activeConvId: string;
+  curation?: TrialCuration | null;
+  viewCurationMode?: ViewCurationMode;
+  activeLaneId?: string | null;
   onJumpToMsg: (msgRef: string, convId?: string) => void;
   onSelectConv: (convId: string) => void;
+  onSelectLane?: (laneId: string | null) => void;
   onOpenFileChange?: (path: string) => void;
   onOpenChangesTab?: () => void;
 }
@@ -34,15 +47,131 @@ export const RightSummaryPanel = React.memo(function RightSummaryPanel({
   ir,
   changes,
   activeConvId,
+  curation = null,
+  viewCurationMode = 'raw',
+  activeLaneId = null,
   onJumpToMsg,
   onSelectConv,
+  onSelectLane,
   onOpenFileChange,
   onOpenChangesTab,
 }: RightSummaryPanelProps) {
   const { t } = useI18n();
   const [toolCycleIdx, setToolCycleIdx] = useState<Record<string, number>>({});
+  const [showAuxConvs, setShowAuxConvs] = useState(false);
   const statusStyle = getStatusClasses(ir.outcome.display_status);
   const reward = ir.outcome.reward;
+
+  const isCurated = Boolean(curation && viewCurationMode === 'curated');
+
+  useEffect(() => {
+    setShowAuxConvs(false);
+  }, [ir.summary.id]);
+
+  const { primaryItems, auxItems } = useMemo(
+    () =>
+      buildUnifiedSessions(ir, curation, isCurated, {
+        mainConv: t('mainConv'),
+        splitBadge: t('curationSplitBadge'),
+        mergedBadge: t('curationMergedBadge'),
+        supersededBadge: t('curationSupersededBadge'),
+        statelessRuns: t('curationStatelessRuns'),
+      }),
+    [ir, curation, isCurated, t]
+  );
+
+  const isActiveInAux =
+    isCurated &&
+    !activeLaneId &&
+    auxItems.some((item) => item.kind === 'conv' && item.id === activeConvId);
+  const effectiveShowAux = showAuxConvs || isActiveInAux;
+
+  const showConversationsCard = isCurated
+    ? primaryItems.length + auxItems.length > 1
+    : ir.conversations.length > 1;
+
+  const renderCuratedSessionRow = (item: UnifiedSessionItem) => {
+    const active =
+      item.kind === 'lane' ? activeLaneId === item.id : !activeLaneId && activeConvId === item.id;
+    const Icon =
+      item.kind === 'lane'
+        ? item.lane?.mode === 'split'
+          ? Split
+          : Layers
+        : MessageSquare;
+
+    return (
+      <button
+        key={item.key}
+        type="button"
+        title={item.tooltip}
+        onClick={() => {
+          if (item.kind === 'lane') {
+            onSelectLane?.(item.id);
+          } else {
+            onSelectLane?.(null);
+            onSelectConv(item.id);
+          }
+        }}
+        className={`w-full text-left p-2 rounded-md border cursor-pointer transition ${
+          active
+            ? 'border-blue-500 bg-[var(--pt-accent-soft)]'
+            : item.isAux
+              ? 'border-dashed border-[var(--pt-border)] bg-[var(--pt-surface-2)]/55 text-[var(--pt-text-muted)] hover:border-[var(--pt-border-strong)] hover:text-[var(--pt-text)]'
+              : 'border-[var(--pt-border)] bg-[var(--pt-surface-2)] hover:border-[var(--pt-border-strong)]'
+        }`}
+      >
+        <div className="flex items-center justify-between gap-1.5 text-[11.5px]">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Icon
+              className={`w-3 h-3 shrink-0 ${
+                active
+                  ? 'text-blue-600 dark:text-blue-400'
+                  : item.kind === 'lane'
+                    ? 'text-violet-600 dark:text-violet-400'
+                    : 'text-[var(--pt-text-muted)]'
+              }`}
+            />
+            <span className="font-semibold text-[var(--pt-text)] truncate">{item.title}</span>
+          </div>
+          <span className="font-mono text-[10.5px] text-[var(--pt-text-muted)] tabular-nums shrink-0">
+            {item.messageCount} msgs
+          </span>
+        </div>
+
+        {(item.roleTag || item.badgeText || item.subtitleId) && (
+          <div className="mt-1 flex flex-wrap items-center gap-1">
+            {item.roleTag && (
+              <span
+                className={`px-1.5 py-0 rounded border text-[9.5px] font-semibold leading-tight ${getRoleTagClasses(
+                  item.roleTag,
+                  false
+                )}`}
+              >
+                {item.roleTag}
+              </span>
+            )}
+            {item.badgeText && (
+              <span
+                className={`px-1 py-0 rounded text-[9.5px] font-medium ${
+                  item.kind === 'lane'
+                    ? 'bg-violet-500/12 text-violet-700 dark:text-violet-300'
+                    : 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                }`}
+              >
+                {item.badgeText}
+              </span>
+            )}
+            {item.subtitleId && (
+              <span className="text-[9.5px] font-mono text-[var(--pt-text-muted)] ml-auto truncate">
+                {item.subtitleId}
+              </span>
+            )}
+          </div>
+        )}
+      </button>
+    );
+  };
 
   return (
     <aside className="w-[300px] xl:w-[320px] shrink-0 border-l border-[var(--pt-border)] bg-[var(--pt-surface-2)]/70 overflow-y-auto p-3 space-y-2.5">
@@ -280,48 +409,86 @@ export const RightSummaryPanel = React.memo(function RightSummaryPanel({
         </CollapsibleCard>
       )}
 
-      {/* Conversations Card (when > 1 conv) */}
-      {ir.conversations.length > 1 && (
+      {/* Conversations Card (synced with AI Curation Overlay when curated) */}
+      {showConversationsCard && (
         <CollapsibleCard
           title={t('conversations')}
           icon={<GitBranch className="w-3.5 h-3.5 text-indigo-500" />}
           badge={
             <span className="font-mono text-[10.5px] text-[var(--pt-text-muted)] tabular-nums">
-              {ir.conversations.length}
+              {isCurated ? primaryItems.length : ir.conversations.length}
             </span>
           }
           defaultOpen
         >
-          <div className="space-y-1.5">
-            {ir.conversations.map((conv) => {
-              const active = conv.id === activeConvId;
-              return (
-                <div
-                  key={conv.id}
-                  onClick={() => onSelectConv(conv.id)}
-                  className={`p-2 rounded-md border cursor-pointer transition ${
-                    active
-                      ? 'border-blue-500 bg-[var(--pt-accent-soft)]'
-                      : 'border-[var(--pt-border)] bg-[var(--pt-surface-2)] hover:border-[var(--pt-border-strong)]'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1 text-[11.5px]">
-                    <span className="font-semibold text-[var(--pt-text)] truncate">{conv.title}</span>
-                    <span className="font-mono text-[10.5px] text-[var(--pt-text-muted)] tabular-nums shrink-0">
-                      {conv.message_count} msgs
+          {isCurated ? (
+            <div className="space-y-1.5">
+              {primaryItems.map((item) => renderCuratedSessionRow(item))}
+
+              {auxItems.length > 0 && (
+                <div className="space-y-1.5 pt-1 border-t border-[var(--pt-border)]/70">
+                  <button
+                    type="button"
+                    onClick={() => setShowAuxConvs((s) => !s)}
+                    className="w-full px-2 py-1 rounded-md border border-dashed border-[var(--pt-border-strong)] bg-[var(--pt-surface-2)] text-[11px] font-medium text-[var(--pt-text-muted)] hover:text-[var(--pt-text)] hover:border-blue-400/60 transition flex items-center justify-between cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      {effectiveShowAux ? (
+                        <EyeOff className="w-3 h-3" />
+                      ) : (
+                        <ChevronRight className="w-3 h-3" />
+                      )}
+                      <span>
+                        {effectiveShowAux
+                          ? t('curationHideAuxConvs')
+                          : t('curationAuxConvs').replace('{n}', String(auxItems.length))}
+                      </span>
                     </span>
-                  </div>
-                  {!conv.is_main && (conv.spawn_msg_ref || conv.collect_msg_ref) && (
-                    <div className="mt-1 flex items-center gap-1.5 text-[10.5px] font-mono text-indigo-600 dark:text-indigo-400">
-                      {conv.spawn_msg_ref && <span>spawn {conv.spawn_msg_ref}</span>}
-                      <span>→</span>
-                      {conv.collect_msg_ref && <span>collect {conv.collect_msg_ref}</span>}
+                    <span className="font-mono text-[10px] tabular-nums">{auxItems.length}</span>
+                  </button>
+                  {effectiveShowAux && (
+                    <div className="space-y-1.5">
+                      {auxItems.map((item) => renderCuratedSessionRow(item))}
                     </div>
                   )}
                 </div>
-              );
-            })}
-          </div>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {ir.conversations.map((conv) => {
+                const active = conv.id === activeConvId;
+                return (
+                  <div
+                    key={conv.id}
+                    onClick={() => {
+                      onSelectLane?.(null);
+                      onSelectConv(conv.id);
+                    }}
+                    className={`p-2 rounded-md border cursor-pointer transition ${
+                      active
+                        ? 'border-blue-500 bg-[var(--pt-accent-soft)]'
+                        : 'border-[var(--pt-border)] bg-[var(--pt-surface-2)] hover:border-[var(--pt-border-strong)]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1 text-[11.5px]">
+                      <span className="font-semibold text-[var(--pt-text)] truncate">{conv.title}</span>
+                      <span className="font-mono text-[10.5px] text-[var(--pt-text-muted)] tabular-nums shrink-0">
+                        {conv.message_count} msgs
+                      </span>
+                    </div>
+                    {!conv.is_main && (conv.spawn_msg_ref || conv.collect_msg_ref) && (
+                      <div className="mt-1 flex items-center gap-1.5 text-[10.5px] font-mono text-indigo-600 dark:text-indigo-400">
+                        {conv.spawn_msg_ref && <span>spawn {conv.spawn_msg_ref}</span>}
+                        <span>→</span>
+                        {conv.collect_msg_ref && <span>collect {conv.collect_msg_ref}</span>}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </CollapsibleCard>
       )}
 

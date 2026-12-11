@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -210,6 +211,185 @@ func TestPrismBenchONPrefixDedupeAndDAG(t *testing.T) {
 	if tr.Summary.Metrics.TotalColdStartMS != 250 {
 		t.Fatalf("expected 250ms cold start, got %d", tr.Summary.Metrics.TotalColdStartMS)
 	}
+}
+
+func TestPrismBenchPrefixTrieHotForkAndParallelWorkers(t *testing.T) {
+	// Scenario 1: Hot-Fork concurrent branches sharing N0 prefix P (like DAG Discovery Tree),
+	// followed by interleaved turns on Branch A and Branch B.
+	// Scenario 2: Two parallel workers starting with identical 1-message opening user prompt,
+	// disambiguated by tool_call_id causal chains.
+	llmEvents := []pbTraceEvent{
+		// Seq 1: main root (shared prefix P)
+		{
+			Seq: 1, TS: "2026-12-11T10:00:00Z", Turn: 1, StatusCode: 200, StopReason: "tool_use",
+			Request: map[string]any{
+				"system": "Explorer system prompt",
+				"messages": []any{
+					map[string]any{"role": "user", "parts": []any{map[string]any{"type": "text", "text": "Solve target binary"}}},
+				},
+			},
+			Response: map[string]any{
+				"text":       "Inspecting binary",
+				"tool_calls": []any{map[string]any{"id": "call_root", "name": "exec_cmd", "arguments": `{"cmd":"file bin"}`}},
+			},
+		},
+		// Seq 2: Branch A extends main (seq 1)
+		{
+			Seq: 2, TS: "2026-12-11T10:00:02Z", Turn: 2, StatusCode: 200, StopReason: "tool_use",
+			Request: map[string]any{
+				"system_ref_seq":      1,
+				"messages_prefix_ref": map[string]any{"seq": 1, "count": 1},
+				"messages_delta": []any{
+					map[string]any{"role": "assistant", "parts": []any{map[string]any{"type": "text", "text": "Inspecting binary"}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"type": "tool_result", "tool_call_id": "call_root", "name": "exec_cmd", "content": "ELF 64-bit"}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"type": "text", "text": "Branch A: analyze crypto"}}},
+				},
+			},
+			Response: map[string]any{
+				"text":       "Branch A step 1",
+				"tool_calls": []any{map[string]any{"id": "call_A1", "name": "exec_cmd", "arguments": `{"cmd":"strings bin"}`}},
+			},
+		},
+		// Seq 3: Branch B hot-forks from seq 1 (same shared prefix count=1) while Branch A is still alive!
+		{
+			Seq: 3, TS: "2026-12-11T10:00:03Z", Turn: 3, StatusCode: 200, StopReason: "tool_use",
+			Request: map[string]any{
+				"system_ref_seq":      1,
+				"messages_prefix_ref": map[string]any{"seq": 1, "count": 1},
+				"messages_delta": []any{
+					map[string]any{"role": "assistant", "parts": []any{map[string]any{"type": "text", "text": "Inspecting binary"}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"type": "tool_result", "tool_call_id": "call_root", "name": "exec_cmd", "content": "ELF 64-bit"}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"type": "text", "text": "Branch B: analyze network"}}},
+				},
+			},
+			Response: map[string]any{
+				"text":       "Branch B step 1",
+				"tool_calls": []any{map[string]any{"id": "call_B1", "name": "exec_cmd", "arguments": `{"cmd":"readelf -a bin"}`}},
+			},
+		},
+		// Seq 4: Branch A continues (interleaved after Branch B!) -> MUST land on main (Branch A), NOT Branch B!
+		{
+			Seq: 4, TS: "2026-12-11T10:00:05Z", Turn: 4, StatusCode: 200, StopReason: "end_turn",
+			Request: map[string]any{
+				"system_ref_seq":      1,
+				"messages_prefix_ref": map[string]any{"seq": 2, "count": 4},
+				"messages_delta": []any{
+					map[string]any{"role": "assistant", "parts": []any{map[string]any{"type": "text", "text": "Branch A step 1"}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"type": "tool_result", "tool_call_id": "call_A1", "name": "exec_cmd", "content": "AES key found"}}},
+				},
+			},
+			Response: map[string]any{"text": "Branch A finished crypto"},
+		},
+		// Seq 5: Branch B continues -> MUST land on branch-1 (Branch B), NOT main!
+		{
+			Seq: 5, TS: "2026-12-11T10:00:06Z", Turn: 5, StatusCode: 200, StopReason: "end_turn",
+			Request: map[string]any{
+				"system_ref_seq":      1,
+				"messages_prefix_ref": map[string]any{"seq": 3, "count": 4},
+				"messages_delta": []any{
+					map[string]any{"role": "assistant", "parts": []any{map[string]any{"type": "text", "text": "Branch B step 1"}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"type": "tool_result", "tool_call_id": "call_B1", "name": "exec_cmd", "content": "port 8080"}}},
+				},
+			},
+			Response: map[string]any{"text": "Branch B finished network"},
+		},
+		// Seq 6: Parallel Worker #1 with generic opening prompt
+		{
+			Seq: 6, TS: "2026-12-11T10:00:10Z", Turn: 6, StatusCode: 200, StopReason: "tool_use",
+			Request: map[string]any{
+				"system": "Worker system prompt",
+				"messages": []any{
+					map[string]any{"role": "user", "parts": []any{map[string]any{"type": "text", "text": "Work on the assigned task using the supplied context."}}},
+				},
+			},
+			Response: map[string]any{
+				"text":       "Worker 1 starting",
+				"tool_calls": []any{map[string]any{"id": "call_W1", "name": "exec_cmd", "arguments": `{"cmd":"echo w1"}`}},
+			},
+		},
+		// Seq 7: Parallel Worker #2 starts concurrently with IDENTICAL opening prompt!
+		{
+			Seq: 7, TS: "2026-12-11T10:00:11Z", Turn: 7, StatusCode: 200, StopReason: "tool_use",
+			Request: map[string]any{
+				"system_ref_seq":      6,
+				"messages_prefix_ref": map[string]any{"seq": 6, "count": 1},
+				"messages_delta":      []any{},
+			},
+			Response: map[string]any{
+				"text":       "Worker 2 starting",
+				"tool_calls": []any{map[string]any{"id": "call_W2", "name": "exec_cmd", "arguments": `{"cmd":"echo w2"}`}},
+			},
+		},
+		// Seq 8: Worker #1 follow-up with call_W1
+		{
+			Seq: 8, TS: "2026-12-11T10:00:12Z", Turn: 8, StatusCode: 200, StopReason: "end_turn",
+			Request: map[string]any{
+				"system_ref_seq":      6,
+				"messages_prefix_ref": map[string]any{"seq": 6, "count": 1},
+				"messages_delta": []any{
+					map[string]any{"role": "assistant", "parts": []any{map[string]any{"type": "text", "text": "Worker 1 starting"}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"type": "tool_result", "tool_call_id": "call_W1", "name": "exec_cmd", "content": "w1"}}},
+				},
+			},
+			Response: map[string]any{"text": "Worker 1 done"},
+		},
+		// Seq 9: Worker #2 follow-up with call_W2
+		{
+			Seq: 9, TS: "2026-12-11T10:00:13Z", Turn: 9, StatusCode: 200, StopReason: "end_turn",
+			Request: map[string]any{
+				"system_ref_seq":      6,
+				"messages_prefix_ref": map[string]any{"seq": 7, "count": 1},
+				"messages_delta": []any{
+					map[string]any{"role": "assistant", "parts": []any{map[string]any{"type": "text", "text": "Worker 2 starting"}}},
+					map[string]any{"role": "user", "parts": []any{map[string]any{"type": "tool_result", "tool_call_id": "call_W2", "name": "exec_cmd", "content": "w2"}}},
+				},
+			},
+			Response: map[string]any{"text": "Worker 2 done"},
+		},
+	}
+
+	rec := assemblePrismBenchTrialIR("ds_test", "job_test", pbTrialDoc{ID: "tr_fork"}, "llm_trace.jsonl", llmEvents, nil, nil, nil, nil, false, nil, nil, nil)
+	if len(rec.IR.Conversations) != 4 {
+		t.Fatalf("expected 4 cleanly separated conversations (main/A, branch-B, worker-1, worker-2), got %d", len(rec.IR.Conversations))
+	}
+	// None of the 4 conversations should have a fake compaction segment!
+	for _, c := range rec.IR.Conversations {
+		if len(c.Segments) != 1 {
+			t.Fatalf("conv %q should have 1 segment (zero fake compaction), got %d", c.ID, len(c.Segments))
+		}
+	}
+	// Verify Branch A (main) has Branch A finished crypto and NOT Branch B
+	mainText := convAllText(rec.IR.Conversations[0])
+	branchBText := convAllText(rec.IR.Conversations[1])
+	w1Text := convAllText(rec.IR.Conversations[2])
+	w2Text := convAllText(rec.IR.Conversations[3])
+
+	if !strings.Contains(mainText, "Branch A finished crypto") || strings.Contains(mainText, "Branch B") {
+		t.Fatalf("main conv contaminated:\n%s", mainText)
+	}
+	if !strings.Contains(branchBText, "Branch B finished network") || strings.Contains(branchBText, "Branch A") {
+		t.Fatalf("branch B contaminated:\n%s", branchBText)
+	}
+	if !strings.Contains(w1Text, "Worker 1 done") || strings.Contains(w1Text, "Worker 2") {
+		t.Fatalf("worker 1 contaminated:\n%s", w1Text)
+	}
+	if !strings.Contains(w2Text, "Worker 2 done") || strings.Contains(w2Text, "Worker 1") {
+		t.Fatalf("worker 2 contaminated:\n%s", w2Text)
+	}
+}
+
+func convAllText(c ir.Conversation) string {
+	var sb strings.Builder
+	for _, seg := range c.Segments {
+		for _, m := range seg.Messages {
+			for _, b := range m.Blocks {
+				sb.WriteString(b.Text)
+				sb.WriteString(b.Content)
+				sb.WriteByte('\n')
+			}
+		}
+	}
+	return sb.String()
 }
 
 func TestClaudeCodeAdapterWithSubagent(t *testing.T) {

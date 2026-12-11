@@ -3,12 +3,15 @@ package mcp
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/prismtraj/prismtraj/internal/index"
+	"github.com/prismtraj/prismtraj/internal/tools"
 )
 
 func TestMCPStdioLifecycleAndTools(t *testing.T) {
@@ -69,6 +72,38 @@ func TestMCPStdioLifecycleAndTools(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(outDir, fname)); err != nil {
 			t.Fatalf("expected exported file %s: %v", fname, err)
 		}
+	}
+}
+
+func TestMCPStreamableHTTPReadOnlyScope(t *testing.T) {
+	mgr, err := index.NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := tools.NewRegistry(mgr)
+	srv := NewReadOnlyServer(reg, "0.2.0")
+
+	// 1. tools/list over POST /mcp should include get_trial_digest and exclude mount_dataset.
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "get_trial_digest") || !strings.Contains(body, "verify_citations") {
+		t.Fatalf("expected new deep tools in HTTP MCP list: %s", body)
+	}
+	if strings.Contains(body, `"mount_dataset"`) {
+		t.Fatalf("read-only HTTP MCP must not expose mount_dataset: %s", body)
+	}
+
+	// 2. Direct call to mount_dataset over read-only HTTP MCP must return isError=true.
+	req2 := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mount_dataset","arguments":{"path":"/tmp"}}}`))
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, req2)
+	if !strings.Contains(rec2.Body.String(), `"isError":true`) {
+		t.Fatalf("expected scope rejection for mount_dataset, got: %s", rec2.Body.String())
 	}
 }
 
