@@ -84,6 +84,10 @@ class PrismTrajClient {
     );
   }
 
+  getDatasetEventsUrl(datasetId: string): string {
+    return `/api/v1/datasets/${encodeURIComponent(datasetId)}/events`;
+  }
+
   async getTrialIR(trialId: string): Promise<TrialIR> {
     return this.fetchJson<TrialIR>(`/api/v1/trials/${encodeURIComponent(trialId)}/ir`);
   }

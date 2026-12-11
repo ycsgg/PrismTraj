@@ -348,7 +348,79 @@ func loadPrismBenchRunsRoot(root string, jobDirs []string, datasetID string, sou
 	return bundle, nil
 }
 
-func parsePrismBenchSource(src pbSource, datasetID, fallbackJobID string) (ir.JobSummary, []*ir.TrialRecord, error) {
+type pbJobMeta struct {
+	jobDoc       pbJobDoc
+	manifest     pbManifestLock
+	jobID        string
+	jobName      string
+	createdAt    time.Time
+	status       string
+	digest       string
+	obsByTrial   map[string][]ir.Observation
+	cmpByTrial   map[string][]ir.Comparison
+	dlvByTrial   map[string][]ir.Deliverable
+	trialDocs    []pbTrialDoc
+	trialDocByID map[string]pbTrialDoc
+	lockByID     map[string]pbTrialLock
+}
+
+func statPBSourceModTime(src pbSource, rel string) (time.Time, bool) {
+	dirSrc, ok := src.(*dirPBSource)
+	if !ok || rel == "" {
+		return time.Time{}, false
+	}
+	info, err := os.Stat(filepath.Join(dirSrc.root, filepath.FromSlash(rel)))
+	if err != nil {
+		return time.Time{}, false
+	}
+	return info.ModTime(), true
+}
+
+func listPBSubdirs(src pbSource, rel string) []string {
+	if dirSrc, ok := src.(*dirPBSource); ok {
+		entries, err := os.ReadDir(filepath.Join(dirSrc.root, filepath.FromSlash(rel)))
+		if err != nil {
+			return nil
+		}
+		out := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+				out = append(out, e.Name())
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	raw := src.ListDir(rel)
+	out := make([]string, 0, len(raw))
+	for _, name := range raw {
+		if !strings.HasPrefix(name, ".") {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func pbTrialDirExists(src pbSource, trialID string) bool {
+	if dirSrc, ok := src.(*dirPBSource); ok {
+		for _, sub := range []string{"trials", "traces"} {
+			if info, err := os.Stat(filepath.Join(dirSrc.root, sub, trialID)); err == nil && info.IsDir() {
+				return true
+			}
+		}
+		return false
+	}
+	for _, sub := range []string{"trials", "traces"} {
+		for _, name := range src.ListDir(sub) {
+			if name == trialID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func loadPrismBenchJobMeta(src pbSource, fallbackJobID string) pbJobMeta {
 	var jobDoc pbJobDoc
 	if b, err := src.ReadFile("job.json"); err == nil {
 		_ = json.Unmarshal(b, &jobDoc)
@@ -379,7 +451,6 @@ func parsePrismBenchSource(src pbSource, datasetID, fallbackJobID string) (ir.Jo
 		createdAt = time.Now().UTC()
 	}
 
-	// Read observations, comparisons, deliverables indexed by trial_id.
 	obsByTrial := map[string][]ir.Observation{}
 	if b, err := src.ReadFile("observations.jsonl"); err == nil {
 		if entries, err := readJSONLinesRaw(bytes.NewReader(b)); err == nil {
@@ -419,93 +490,26 @@ func parsePrismBenchSource(src pbSource, datasetID, fallbackJobID string) (ir.Jo
 		}
 	}
 
-	// Load trial metadata list: prefer trials.jsonl, else build from manifest.lock.json + trials/ directory.
+	lockByID := map[string]pbTrialLock{}
+	for _, tl := range manifest.Trials {
+		lockByID[tl.TrialID] = tl
+	}
+
 	var trialDocs []pbTrialDoc
+	trialDocByID := map[string]pbTrialDoc{}
 	if b, err := src.ReadFile("trials.jsonl"); err == nil {
 		if entries, err := readJSONLinesRaw(bytes.NewReader(b)); err == nil {
 			for _, e := range entries {
 				var td pbTrialDoc
 				if json.Unmarshal(e.Raw, &td) == nil && td.ID != "" {
-					trialDocs = append(trialDocs, td)
-				}
-			}
-		}
-	}
-
-	if len(trialDocs) == 0 {
-		// Discover from trials/ or traces/ dirs, enriching with manifest.lock.json.
-		lockByID := map[string]pbTrialLock{}
-		for _, tl := range manifest.Trials {
-			lockByID[tl.TrialID] = tl
-		}
-		dirNames := src.ListDir("trials")
-		if len(dirNames) == 0 {
-			dirNames = src.ListDir("traces")
-		}
-		for idx, tid := range dirNames {
-			td := pbTrialDoc{
-				ID:     tid,
-				JobID:  jobID,
-				Status: "completed",
-			}
-			// Match manifest lock either by exact id or suffix/index
-			if tl, ok := lockByID[tid]; ok {
-				td.GroupKey = tl.GroupKey
-				td.RepeatIndex = tl.RepeatIndex
-				td.Axes = tl.Axes
-				td.Mounted = tl.Mounted
-				td.ModelSlots = tl.ModelSlots
-			} else if idx < len(manifest.Trials) {
-				tl := manifest.Trials[idx]
-				td.GroupKey = tl.GroupKey
-				td.RepeatIndex = tl.RepeatIndex
-				td.Axes = tl.Axes
-				td.Mounted = tl.Mounted
-				td.ModelSlots = tl.ModelSlots
-			}
-			trialDocs = append(trialDocs, td)
-		}
-	}
-
-	records := make([]*ir.TrialRecord, len(trialDocs))
-	if len(trialDocs) <= 1 {
-		for i, td := range trialDocs {
-			records[i] = buildPrismBenchTrial(src, datasetID, jobID, td, obsByTrial[td.ID], cmpByTrial[td.ID], dlvByTrial[td.ID])
-		}
-	} else {
-		workers := runtime.GOMAXPROCS(0)
-		if workers < 2 {
-			workers = 2
-		}
-		if workers > len(trialDocs) {
-			workers = len(trialDocs)
-		}
-		var nextIdx atomic.Int64
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for w := 0; w < workers; w++ {
-			go func() {
-				defer wg.Done()
-				for {
-					idx := int(nextIdx.Add(1) - 1)
-					if idx >= len(trialDocs) {
-						return
+					if idx, exists := findTrialDocIdx(trialDocs, td.ID); exists {
+						trialDocs[idx] = td
+					} else {
+						trialDocs = append(trialDocs, td)
 					}
-					td := trialDocs[idx]
-					records[idx] = buildPrismBenchTrial(src, datasetID, jobID, td, obsByTrial[td.ID], cmpByTrial[td.ID], dlvByTrial[td.ID])
+					trialDocByID[td.ID] = td
 				}
-			}()
-		}
-		wg.Wait()
-	}
-
-	var passedCount, failedCount int
-	for _, rec := range records {
-		switch rec.IR.Summary.DisplayStatus {
-		case ir.StatusPassed:
-			passedCount++
-		case ir.StatusFailed, ir.StatusAbandoned:
-			failedCount++
+			}
 		}
 	}
 
@@ -518,18 +522,230 @@ func parsePrismBenchSource(src pbSource, datasetID, fallbackJobID string) (ir.Jo
 		digest = manifest.LockDigest
 	}
 
+	return pbJobMeta{
+		jobDoc:       jobDoc,
+		manifest:     manifest,
+		jobID:        jobID,
+		jobName:      jobName,
+		createdAt:    createdAt,
+		status:       status,
+		digest:       digest,
+		obsByTrial:   obsByTrial,
+		cmpByTrial:   cmpByTrial,
+		dlvByTrial:   dlvByTrial,
+		trialDocs:    trialDocs,
+		trialDocByID: trialDocByID,
+		lockByID:     lockByID,
+	}
+}
+
+func findTrialDocIdx(docs []pbTrialDoc, id string) (int, bool) {
+	for i := range docs {
+		if docs[i].ID == id {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func synthesizeTrialDoc(meta pbJobMeta, tid string, fallbackIdx int) pbTrialDoc {
+	defaultStatus := "completed"
+	if strings.EqualFold(meta.jobDoc.Status, "running") || strings.EqualFold(meta.jobDoc.Status, "pending") {
+		defaultStatus = "running"
+	}
+	td := pbTrialDoc{
+		ID:     tid,
+		JobID:  meta.jobID,
+		Status: defaultStatus,
+	}
+	if tl, ok := meta.lockByID[tid]; ok {
+		td.GroupKey = tl.GroupKey
+		td.RepeatIndex = tl.RepeatIndex
+		td.Axes = tl.Axes
+		td.Mounted = tl.Mounted
+		td.ModelSlots = tl.ModelSlots
+	} else if fallbackIdx >= 0 && fallbackIdx < len(meta.manifest.Trials) {
+		tl := meta.manifest.Trials[fallbackIdx]
+		td.GroupKey = tl.GroupKey
+		td.RepeatIndex = tl.RepeatIndex
+		td.Axes = tl.Axes
+		td.Mounted = tl.Mounted
+		td.ModelSlots = tl.ModelSlots
+	}
+	return td
+}
+
+type pbTrialBuildSpec struct {
+	td            pbTrialDoc
+	inTrialsJSONL bool
+}
+
+func buildPrismBenchTrialsConcurrent(src pbSource, datasetID string, meta pbJobMeta, specs []pbTrialBuildSpec) []*ir.TrialRecord {
+	records := make([]*ir.TrialRecord, len(specs))
+	if len(specs) <= 1 {
+		for i, sp := range specs {
+			records[i] = buildPrismBenchTrial(src, datasetID, meta.jobID, sp.td, sp.inTrialsJSONL, meta.obsByTrial[sp.td.ID], meta.cmpByTrial[sp.td.ID], meta.dlvByTrial[sp.td.ID])
+		}
+		return records
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 2 {
+		workers = 2
+	}
+	if workers > len(specs) {
+		workers = len(specs)
+	}
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(specs) {
+					return
+				}
+				sp := specs[idx]
+				records[idx] = buildPrismBenchTrial(src, datasetID, meta.jobID, sp.td, sp.inTrialsJSONL, meta.obsByTrial[sp.td.ID], meta.cmpByTrial[sp.td.ID], meta.dlvByTrial[sp.td.ID])
+			}
+		}()
+	}
+	wg.Wait()
+	return records
+}
+
+// ReloadPrismBenchTrials parses ONLY the requested targetTrialIDs from a local PrismBench job/export dir
+// without reparsing untouched trials in the job. It also supports newly created trial directories under
+// trials/<tid> or traces/<tid> even if they are not yet listed in trials.jsonl.
+func ReloadPrismBenchTrials(dir, datasetID string, targetTrialIDs []string) (ir.JobSummary, []*ir.TrialRecord, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return ir.JobSummary{}, nil, fmt.Errorf("stat prismbench dir %q: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return ir.JobSummary{}, nil, fmt.Errorf("%q is not a directory", dir)
+	}
+
+	src := &dirPBSource{root: dir}
+	meta := loadPrismBenchJobMeta(src, filepath.Base(dir))
+
+	seen := make(map[string]bool, len(targetTrialIDs))
+	specs := make([]pbTrialBuildSpec, 0, len(targetTrialIDs))
+	for _, tid := range targetTrialIDs {
+		tid = strings.TrimSpace(tid)
+		if tid == "" || seen[tid] {
+			continue
+		}
+		seen[tid] = true
+		if td, ok := meta.trialDocByID[tid]; ok {
+			specs = append(specs, pbTrialBuildSpec{td: td, inTrialsJSONL: true})
+			continue
+		}
+		if pbTrialDirExists(src, tid) {
+			specs = append(specs, pbTrialBuildSpec{
+				td:            synthesizeTrialDoc(meta, tid, -1),
+				inTrialsJSONL: false,
+			})
+		}
+	}
+
+	records := buildPrismBenchTrialsConcurrent(src, datasetID, meta, specs)
+
+	var passedCount, failedCount int
+	for _, rec := range records {
+		switch rec.IR.Summary.DisplayStatus {
+		case ir.StatusPassed:
+			passedCount++
+		case ir.StatusFailed, ir.StatusAbandoned:
+			failedCount++
+		}
+	}
+
 	jobSummary := ir.JobSummary{
-		ID:             jobID,
+		ID:             meta.jobID,
 		DatasetID:      datasetID,
-		Name:           jobName,
-		Description:    jobDoc.Description,
-		Status:         status,
-		CreatedAt:      createdAt,
-		ManifestDigest: digest,
+		Name:           meta.jobName,
+		Description:    meta.jobDoc.Description,
+		Status:         meta.status,
+		CreatedAt:      meta.createdAt,
+		ManifestDigest: meta.digest,
 		TrialCount:     len(records),
 		PassedCount:    passedCount,
 		FailedCount:    failedCount,
-		AxesOrder:      manifest.AxesOrder,
+		AxesOrder:      meta.manifest.AxesOrder,
+	}
+	return jobSummary, records, nil
+}
+
+func parsePrismBenchSource(src pbSource, datasetID, fallbackJobID string) (ir.JobSummary, []*ir.TrialRecord, error) {
+	meta := loadPrismBenchJobMeta(src, fallbackJobID)
+
+	var specs []pbTrialBuildSpec
+	seenIDs := make(map[string]bool, len(meta.trialDocs))
+	for _, td := range meta.trialDocs {
+		specs = append(specs, pbTrialBuildSpec{td: td, inTrialsJSONL: true})
+		seenIDs[td.ID] = true
+	}
+
+	// Discover trials from trials/ or traces/ dirs (both when trials.jsonl is absent and when
+	// a live run has created new trial directories before updating trials.jsonl).
+	dirNames := listPBSubdirs(src, "trials")
+	if len(dirNames) == 0 {
+		dirNames = listPBSubdirs(src, "traces")
+	} else if traceDirs := listPBSubdirs(src, "traces"); len(traceDirs) > 0 {
+		dirSet := make(map[string]bool, len(dirNames))
+		for _, n := range dirNames {
+			dirSet[n] = true
+		}
+		for _, n := range traceDirs {
+			if !dirSet[n] {
+				dirNames = append(dirNames, n)
+			}
+		}
+		sort.Strings(dirNames)
+	}
+
+	useFallbackIdx := len(meta.trialDocs) == 0
+	for idx, tid := range dirNames {
+		if seenIDs[tid] {
+			continue
+		}
+		seenIDs[tid] = true
+		fbIdx := -1
+		if useFallbackIdx {
+			fbIdx = idx
+		}
+		specs = append(specs, pbTrialBuildSpec{
+			td:            synthesizeTrialDoc(meta, tid, fbIdx),
+			inTrialsJSONL: false,
+		})
+	}
+
+	records := buildPrismBenchTrialsConcurrent(src, datasetID, meta, specs)
+
+	var passedCount, failedCount int
+	for _, rec := range records {
+		switch rec.IR.Summary.DisplayStatus {
+		case ir.StatusPassed:
+			passedCount++
+		case ir.StatusFailed, ir.StatusAbandoned:
+			failedCount++
+		}
+	}
+
+	jobSummary := ir.JobSummary{
+		ID:             meta.jobID,
+		DatasetID:      datasetID,
+		Name:           meta.jobName,
+		Description:    meta.jobDoc.Description,
+		Status:         meta.status,
+		CreatedAt:      meta.createdAt,
+		ManifestDigest: meta.digest,
+		TrialCount:     len(records),
+		PassedCount:    passedCount,
+		FailedCount:    failedCount,
+		AxesOrder:      meta.manifest.AxesOrder,
 	}
 	return jobSummary, records, nil
 }
@@ -552,6 +768,7 @@ func buildPrismBenchTrial(
 	src pbSource,
 	datasetID, jobID string,
 	td pbTrialDoc,
+	inTrialsJSONL bool,
 	obs []ir.Observation,
 	cmps []ir.Comparison,
 	dlvs []ir.Deliverable,
@@ -559,13 +776,22 @@ func buildPrismBenchTrial(
 	llmBytes, llmRel := readTrialArtifact(src, td.ID, "llm_trace.jsonl")
 	toolBytes, _ := readTrialArtifact(src, td.ID, "tool_trace.jsonl")
 	netBytes, _ := readTrialArtifact(src, td.ID, "net_trace.jsonl")
-	rewardBytes, _ := readTrialArtifact(src, td.ID, "reward.json")
+	rewardBytes, rewardRel := readTrialArtifact(src, td.ID, "reward.json")
 
 	reward := td.Reward
-	if reward == nil && len(rewardBytes) > 0 {
+	rewardOverridesStaleStatus := false
+	if len(rewardBytes) > 0 {
 		var r ir.Reward
 		if json.Unmarshal(rewardBytes, &r) == nil {
-			reward = &r
+			rewardMtime, hasRewardMtime := statPBSourceModTime(src, rewardRel)
+			trialsMtime, hasTrialsMtime := statPBSourceModTime(src, "trials.jsonl")
+			isNewer := hasRewardMtime && (!hasTrialsMtime || rewardMtime.After(trialsMtime) || (rewardMtime.Equal(trialsMtime) && td.Reward == nil))
+			if reward == nil || isNewer {
+				reward = &r
+				if isNewer || !inTrialsJSONL || td.Status == "" {
+					rewardOverridesStaleStatus = true
+				}
+			}
 		}
 	}
 
@@ -595,7 +821,7 @@ func buildPrismBenchTrial(
 	rec := assemblePrismBenchTrialIR(
 		datasetID, jobID, td, sourceDesc,
 		llmEvents, validLLMEntries, toolEvents, netEvents,
-		reward, obs, cmps, dlvs,
+		reward, rewardOverridesStaleStatus, obs, cmps, dlvs,
 	)
 	if dirSrc, ok := src.(*dirPBSource); ok {
 		wsDir := filepath.Join(dirSrc.root, "trials", td.ID, "workspace")
@@ -666,7 +892,7 @@ func parseStandalonePrismBenchLLMTrace(path, datasetID, jobID string) (*ir.Trial
 		JobID:  jobID,
 		Status: "completed",
 	}
-	return assemblePrismBenchTrialIR(datasetID, jobID, td, path, llmEvents, validLLMEntries, toolEvents, netEvents, reward, nil, nil, nil), nil
+	return assemblePrismBenchTrialIR(datasetID, jobID, td, path, llmEvents, validLLMEntries, toolEvents, netEvents, reward, true, nil, nil, nil), nil
 }
 
 // turnAnchor tracks a response message's timestamp window for aligning tool/net spans.
@@ -699,6 +925,7 @@ func assemblePrismBenchTrialIR(
 	toolEvents []pbTraceEvent,
 	netEvents []pbTraceEvent,
 	reward *ir.Reward,
+	rewardOverridesStaleStatus bool,
 	obs []ir.Observation,
 	cmps []ir.Comparison,
 	dlvs []ir.Deliverable,
@@ -1475,7 +1702,7 @@ func assemblePrismBenchTrialIR(
 	}
 
 	// Compute display status matching PrismBench's state machine.
-	displayStatus := resolvePrismBenchDisplayStatus(td, reward)
+	displayStatus := resolvePrismBenchDisplayStatus(td, reward, rewardOverridesStaleStatus)
 	var scorePtr *float64
 	var passedPtr *bool
 	if reward != nil {
@@ -1577,7 +1804,18 @@ func assemblePrismBenchTrialIR(
 	return rec
 }
 
-func resolvePrismBenchDisplayStatus(td pbTrialDoc, reward *ir.Reward) ir.DisplayStatus {
+func resolvePrismBenchDisplayStatus(td pbTrialDoc, reward *ir.Reward, rewardOverridesStaleStatus bool) ir.DisplayStatus {
+	if rewardOverridesStaleStatus && reward != nil && reward.Status != "pending_evaluation" {
+		if td.Status == "" || td.Status == "running" || td.Status == "grading" || td.Status == "pending" {
+			if reward.Passed {
+				return ir.StatusPassed
+			}
+			if td.PostSearchAbandoned {
+				return ir.StatusAbandoned
+			}
+			return ir.StatusFailed
+		}
+	}
 	switch td.Status {
 	case "running", "grading", "pending":
 		return ir.StatusRunning
@@ -1805,7 +2043,7 @@ func convertPBRequestMessage(m map[string]any) ir.Message {
 }
 
 func convertPBResponseMessage(ev pbTraceEvent) ir.Message {
-	var blocks []ir.ContentBlock
+	blocks := []ir.ContentBlock{}
 
 	if len(ev.Response) > 0 {
 		if think := asString(ev.Response["thinking"]); think != "" {

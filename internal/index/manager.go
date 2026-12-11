@@ -30,15 +30,18 @@ var ErrDatasetNotFound = errors.New("dataset not found")
 
 // Manager owns all mounted datasets, resolved TrialRecords, and cached timelines/changes.
 type Manager struct {
-	mu           sync.RWMutex
-	cacheDir     string
-	datasets     map[string]*ir.DatasetBundle
-	datasetOrder []string
-	trials       map[string]*ir.TrialRecord
-	timelines    map[string]*ir.TimelineReport
-	changes      map[string]*replay.ChangesReport
-	gzipCache    map[string]*trialGzipCache
-	searchEng    *search.Engine
+	mu            sync.RWMutex
+	cacheDir      string
+	datasets      map[string]*ir.DatasetBundle
+	datasetOrder  []string
+	trials        map[string]*ir.TrialRecord
+	timelines     map[string]*ir.TimelineReport
+	changes       map[string]*replay.ChangesReport
+	gzipCache     map[string]*trialGzipCache
+	searchEng     *search.Engine
+	watchMu       sync.Mutex
+	watchInterval time.Duration
+	watchers      map[string]*datasetWatcher
 }
 
 // NewManager creates an in-memory dataset & trial registry with a persistent upload/cache directory.
@@ -55,13 +58,15 @@ func NewManager(cacheDir string) (*Manager, error) {
 		return nil, fmt.Errorf("create cache dir %q: %w", cacheDir, err)
 	}
 	return &Manager{
-		cacheDir:  cacheDir,
-		datasets:  make(map[string]*ir.DatasetBundle),
-		trials:    make(map[string]*ir.TrialRecord),
-		timelines: make(map[string]*ir.TimelineReport),
-		changes:   make(map[string]*replay.ChangesReport),
-		gzipCache: make(map[string]*trialGzipCache),
-		searchEng: search.NewEngine(),
+		cacheDir:      cacheDir,
+		datasets:      make(map[string]*ir.DatasetBundle),
+		trials:        make(map[string]*ir.TrialRecord),
+		timelines:     make(map[string]*ir.TimelineReport),
+		changes:       make(map[string]*replay.ChangesReport),
+		gzipCache:     make(map[string]*trialGzipCache),
+		searchEng:     search.NewEngine(),
+		watchInterval: 1500 * time.Millisecond,
+		watchers:      make(map[string]*datasetWatcher),
 	}, nil
 }
 
@@ -271,13 +276,17 @@ type preparedBundleArtifacts struct {
 // prepareBundleArtifacts computes timeline reports, diagnostics, and full-text search tokens
 // concurrently across trials without holding Manager.mu.
 func prepareBundleArtifacts(bundle *ir.DatasetBundle) *preparedBundleArtifacts {
-	n := len(bundle.Trials)
+	return prepareTrialArtifacts(bundle.Trials)
+}
+
+func prepareTrialArtifacts(trials []*ir.TrialRecord) *preparedBundleArtifacts {
+	n := len(trials)
 	res := &preparedBundleArtifacts{
 		timelines: make([]*ir.TimelineReport, n),
 		searchIdx: make([]*search.PreparedTrial, n),
 	}
 	processOne := func(i int) {
-		rec := bundle.Trials[i]
+		rec := trials[i]
 		tl := timeline.BuildReport(rec)
 		diagnose.AnalyzeTrial(rec, tl)
 		res.timelines[i] = tl
@@ -441,6 +450,8 @@ func (m *Manager) DeleteDataset(dsID string) bool {
 	}
 	m.datasetOrder = filtered
 	m.mu.Unlock()
+
+	m.stopWatcherForDeletedDataset(dsID)
 
 	if uploadToRemove != "" {
 		_ = os.Remove(uploadToRemove)

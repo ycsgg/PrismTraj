@@ -23,6 +23,7 @@ export interface DatasetSummary {
   source_path: string;
   source_kind: SourceKind;
   format: DatasetFormat;
+  watchable?: boolean;
   job_count: number;
   trial_count: number;
   passed_count: number;
@@ -30,6 +31,18 @@ export interface DatasetSummary {
   total_cost_native: number;
   currency: string;
   loaded_at: string;
+}
+
+export interface DatasetLiveEvent {
+  dataset_id: string;
+  watchable?: boolean;
+  changed_trials?: string[];
+  added_trials?: string[];
+  removed_trials?: string[];
+  metadata_changed?: boolean;
+  has_running?: boolean;
+  dataset?: DatasetSummary;
+  ts?: string;
 }
 
 export interface JobSummary {

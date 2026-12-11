@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/prismtraj/prismtraj/internal/export"
 	"github.com/prismtraj/prismtraj/internal/index"
@@ -66,6 +67,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/datasets/upload", s.handleUploadDataset)
 	s.mux.HandleFunc("POST /api/v1/datasets/{id}/reload", s.handleReloadDataset)
 	s.mux.HandleFunc("DELETE /api/v1/datasets/{id}", s.handleDeleteDataset)
+	s.mux.HandleFunc("GET /api/v1/datasets/{id}/events", s.handleDatasetEvents)
 	s.mux.HandleFunc("GET /api/v1/datasets/{id}/trials", s.handleDatasetTrials)
 	s.mux.HandleFunc("GET /api/v1/datasets/{id}/export", s.handleDatasetExport)
 	s.mux.HandleFunc("GET /api/v1/export", s.handleExportAll)
@@ -185,6 +187,78 @@ func (s *Server) handleDeleteDataset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleDatasetEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+
+	id := r.PathValue("id")
+	eventsCh, initEv, err := s.mgr.WatchDataset(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, index.ErrDatasetNotFound) {
+			writeError(w, http.StatusNotFound, fmt.Sprintf("dataset %q not found", id))
+			return
+		}
+		if errors.Is(err, index.ErrDatasetNotWatchable) {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("dataset %q is not watchable", id))
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	writeSSE := func(ev index.LiveEvent) bool {
+		payload, err := json.Marshal(ev)
+		if err != nil {
+			return false
+		}
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Event, payload); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
+	if initEv != nil {
+		if !writeSSE(*initEv) {
+			return
+		}
+	}
+
+	pingTicker := time.NewTicker(20 * time.Second)
+	defer pingTicker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-pingTicker.C:
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		case ev, open := <-eventsCh:
+			if !open {
+				return
+			}
+			if !writeSSE(ev) {
+				return
+			}
+			if ev.Event == "dataset.deleted" {
+				return
+			}
+		}
+	}
 }
 
 func (s *Server) handleDatasetTrials(w http.ResponseWriter, r *http.Request) {

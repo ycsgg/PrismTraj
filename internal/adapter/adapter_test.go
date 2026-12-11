@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/prismtraj/prismtraj/internal/ir"
 )
@@ -489,5 +490,132 @@ func TestToolInputRawDedupeAndRawRecordsValidJSON(t *testing.T) {
 	// 3. Malformed JSON -> ToolInputRaw preserved so diagnostics & UI error card work.
 	if astBlocks[2].ToolInputRaw != `{"cmd": broken` {
 		t.Fatalf("expected malformed JSON to preserve ToolInputRaw, got %q", astBlocks[2].ToolInputRaw)
+	}
+}
+
+func TestDatasetSummaryWatchableFlags(t *testing.T) {
+	zipPath := buildTestPrismBenchZip(t)
+	zipBundle, err := LoadPath(zipPath, "", "")
+	if err != nil {
+		t.Fatalf("LoadPath zip: %v", err)
+	}
+	if zipBundle.Summary.Watchable {
+		t.Fatalf("expected zip dataset Watchable=false, got true")
+	}
+
+	uploadBundle, err := LoadPath(zipPath, ir.SourceUpload, "uploaded")
+	if err != nil {
+		t.Fatalf("LoadPath upload: %v", err)
+	}
+	if uploadBundle.Summary.Watchable {
+		t.Fatalf("expected upload dataset Watchable=false, got true")
+	}
+
+	filePath := filepath.Join(t.TempDir(), "chat.jsonl")
+	if err := os.WriteFile(filePath, []byte(`{"role":"user","content":"hi"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fileBundle, err := LoadPath(filePath, "", "")
+	if err != nil {
+		t.Fatalf("LoadPath file: %v", err)
+	}
+	if !fileBundle.Summary.Watchable {
+		t.Fatalf("expected local file dataset Watchable=true, got false")
+	}
+
+	dirPath := filepath.Dir(filePath)
+	dirBundle, err := LoadPath(dirPath, "", "")
+	if err != nil {
+		t.Fatalf("LoadPath dir: %v", err)
+	}
+	if !dirBundle.Summary.Watchable {
+		t.Fatalf("expected local dir dataset Watchable=true, got false")
+	}
+}
+
+func TestRewardJSONMtimePriorityAndReloadPrismBenchTrials(t *testing.T) {
+	jobDir := filepath.Join(t.TempDir(), "job_live_mtime")
+	if err := os.MkdirAll(filepath.Join(jobDir, "trials", "tr_001", "logs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(jobDir, "trials", "tr_002", "logs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = os.WriteFile(filepath.Join(jobDir, "job.json"), []byte(`{"id":"job_live_mtime","name":"Live Mtime Test","status":"running"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(jobDir, "manifest.lock.json"), []byte(`{"lock_digest":"dig1","trials":[{"trial_id":"tr_001","group_key":"g1","axes":{"model":"m1"}},{"trial_id":"tr_002","group_key":"g1","axes":{"model":"m1"}},{"trial_id":"tr_003","group_key":"g2","axes":{"model":"m2"}}]}`), 0o644)
+
+	trialsJSONLPath := filepath.Join(jobDir, "trials.jsonl")
+	trialsJSONL := `{"id":"tr_001","job_id":"job_live_mtime","status":"running","axes":{"model":"m1"}}` + "\n" +
+		`{"id":"tr_002","job_id":"job_live_mtime","status":"running","axes":{"model":"m1"}}` + "\n"
+	if err := os.WriteFile(trialsJSONLPath, []byte(trialsJSONL), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	_ = os.Chtimes(trialsJSONLPath, baseTime, baseTime)
+
+	traceLine := func(tid, text string) string {
+		return `{"seq":1,"ts":"2026-12-10T10:00:00Z","trial_id":"` + tid + `","stream":"llm","turn":1,"model":"m1","duration_ms":100,"request":{"messages":[{"role":"user","parts":[{"type":"text","text":"` + text + `"}]}]},"response":{"text":"ok"}}` + "\n"
+	}
+	_ = os.WriteFile(filepath.Join(jobDir, "trials", "tr_001", "logs", "llm_trace.jsonl"), []byte(traceLine("tr_001", "hello 1")), 0o644)
+	_ = os.WriteFile(filepath.Join(jobDir, "trials", "tr_002", "logs", "llm_trace.jsonl"), []byte(traceLine("tr_002", "hello 2")), 0o644)
+
+	// 1. Older reward.json on tr_002 must NOT override newer trials.jsonl "running".
+	r2Path := filepath.Join(jobDir, "trials", "tr_002", "reward.json")
+	_ = os.WriteFile(r2Path, []byte(`{"passed":true,"score":1.0}`), 0o644)
+	oldTime := baseTime.Add(-5 * time.Second)
+	_ = os.Chtimes(r2Path, oldTime, oldTime)
+
+	// 2. Newer reward.json on tr_001 with status="pending_evaluation" must NOT flip from running.
+	r1Path := filepath.Join(jobDir, "trials", "tr_001", "reward.json")
+	_ = os.WriteFile(r1Path, []byte(`{"passed":false,"score":0.0,"status":"pending_evaluation"}`), 0o644)
+	newerTime := baseTime.Add(5 * time.Second)
+	_ = os.Chtimes(r1Path, newerTime, newerTime)
+
+	bundle, err := LoadPath(jobDir, "", "")
+	if err != nil {
+		t.Fatalf("LoadPath: %v", err)
+	}
+	byID := map[string]*ir.TrialRecord{}
+	for _, r := range bundle.Trials {
+		byID[r.IR.Summary.ID] = r
+	}
+	if byID["tr_001"].IR.Summary.DisplayStatus != ir.StatusRunning {
+		t.Fatalf("expected tr_001 pending_evaluation reward to stay running, got %q", byID["tr_001"].IR.Summary.DisplayStatus)
+	}
+	if byID["tr_002"].IR.Summary.DisplayStatus != ir.StatusRunning {
+		t.Fatalf("expected tr_002 older reward.json not to override running, got %q", byID["tr_002"].IR.Summary.DisplayStatus)
+	}
+
+	// 3. Newer final reward.json on tr_001 (passed) and tr_002 (failed) MUST flip stale running status.
+	_ = os.WriteFile(r1Path, []byte(`{"passed":true,"score":1.0}`), 0o644)
+	_ = os.Chtimes(r1Path, newerTime.Add(time.Second), newerTime.Add(time.Second))
+	_ = os.WriteFile(r2Path, []byte(`{"passed":false,"score":0.0}`), 0o644)
+	_ = os.Chtimes(r2Path, newerTime.Add(time.Second), newerTime.Add(time.Second))
+
+	// 4. Newly created trial dir tr_003 (not yet in trials.jsonl) should be reloadable via ReloadPrismBenchTrials.
+	_ = os.MkdirAll(filepath.Join(jobDir, "trials", "tr_003", "logs"), 0o755)
+	_ = os.WriteFile(filepath.Join(jobDir, "trials", "tr_003", "logs", "llm_trace.jsonl"), []byte(traceLine("tr_003", "brand new trial")), 0o644)
+
+	_, recs, err := ReloadPrismBenchTrials(jobDir, "ds_test", []string{"tr_001", "tr_003"})
+	if err != nil {
+		t.Fatalf("ReloadPrismBenchTrials: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected exactly 2 reloaded trials, got %d", len(recs))
+	}
+	if recs[0].IR.Summary.ID != "tr_001" || recs[0].IR.Summary.DisplayStatus != ir.StatusPassed {
+		t.Fatalf("expected tr_001 to flip to passed, got id=%q status=%q", recs[0].IR.Summary.ID, recs[0].IR.Summary.DisplayStatus)
+	}
+	if recs[1].IR.Summary.ID != "tr_003" || recs[1].IR.Summary.DisplayStatus != ir.StatusRunning || recs[1].IR.Summary.Axes["model"] != "m2" {
+		t.Fatalf("expected tr_003 running with manifest axes model=m2, got %+v", recs[1].IR.Summary)
+	}
+
+	_, recs2, err := ReloadPrismBenchTrials(jobDir, "ds_test", []string{"tr_002"})
+	if err != nil {
+		t.Fatalf("ReloadPrismBenchTrials tr_002: %v", err)
+	}
+	if len(recs2) != 1 || recs2[0].IR.Summary.DisplayStatus != ir.StatusFailed {
+		t.Fatalf("expected tr_002 to flip to failed, got %+v", recs2[0].IR.Summary)
 	}
 }

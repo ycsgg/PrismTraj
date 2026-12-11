@@ -16,6 +16,7 @@ import { I18nProvider, useI18n } from './i18n';
 import type {
   ActiveTab,
   ChangesReport,
+  DatasetLiveEvent,
   DatasetSummary,
   FileTreeNode,
   Message,
@@ -92,6 +93,7 @@ function readInitialUrlState() {
     at: p.get('at') || null,
     hl: p.get('hl') || '',
     q: p.get('q') || '',
+    live: p.get('live') === '1' || p.get('live') === 'true',
     tab: (tab === 'changes' || tab === 'timeline' || tab === 'funnel' || tab === 'raw' ? tab : 'trace') as ActiveTab,
     view,
     sub,
@@ -125,9 +127,21 @@ function PrismTrajApp() {
   const [datasets, setDatasets] = useState<DatasetSummary[]>([]);
   const [activeDatasetId, setActiveDatasetId] = useState<string | null>(initialUrl.current.ds);
   const [trials, setTrials] = useState<TrialSummary[]>([]);
+  const [trialsDatasetId, setTrialsDatasetId] = useState<string | null>(null);
   const [filteredTrialIds, setFilteredTrialIds] = useState<string[]>([]);
   const [tree, setTree] = useState<FileTreeNode | null>(null);
   const [activeTrialId, setActiveTrialId] = useState<string | null>(initialUrl.current.trial);
+
+  // Live Auto-Refresh State & Refs
+  const [liveEnabled, setLiveEnabled] = useState<boolean>(false);
+  const [liveConnected, setLiveConnected] = useState<boolean>(false);
+  const [lastSyncAt, setLastSyncAt] = useState<Date | null>(null);
+  const [liveAutoStopped, setLiveAutoStopped] = useState<boolean>(false);
+  const userDisabledLiveForDatasetRef = useRef<Set<string>>(new Set());
+  const sawRunningForDatasetRef = useRef<boolean>(false);
+  const prevDatasetIdForLiveRef = useRef<string | null>(null);
+  const liveRefreshSeqRef = useRef<number>(0);
+  const staleTabsRef = useRef<Set<'timeline' | 'changes' | 'raw'>>(new Set());
 
   // Active Trial Data
   const [ir, setIr] = useState<TrialIR | null>(null);
@@ -193,6 +207,26 @@ function PrismTrajApp() {
     [datasets, activeDatasetId]
   );
 
+  const isActiveDatasetWatchable = useMemo(() => {
+    if (!activeDataset) return false;
+    return (
+      activeDataset.watchable ??
+      (activeDataset.source_kind !== 'upload' && activeDataset.source_kind !== 'zip')
+    );
+  }, [activeDataset]);
+
+  // Live-safe latest value refs (avoid stale closures in SSE / visibility handlers)
+  const activeDatasetIdRef = useRef<string | null>(activeDatasetId);
+  activeDatasetIdRef.current = activeDatasetId;
+  const activeTrialIdRef = useRef<string | null>(activeTrialId);
+  activeTrialIdRef.current = activeTrialId;
+  const activeTabRef = useRef<ActiveTab>(activeTab);
+  activeTabRef.current = activeTab;
+  const rawModalOpenRef = useRef<boolean>(rawModalOpen);
+  rawModalOpenRef.current = rawModalOpen;
+  const liveEnabledRef = useRef<boolean>(liveEnabled);
+  liveEnabledRef.current = liveEnabled;
+
   // Load datasets list helper
   const refreshDatasets = useCallback(async (preferredId?: string | null) => {
     const list = await apiClient.listDatasets();
@@ -200,6 +234,7 @@ function PrismTrajApp() {
     if (list.length === 0) {
       setActiveDatasetId(null);
       setTrials([]);
+      setTrialsDatasetId(null);
       setTree(null);
       setActiveTrialId(null);
       setIr(null);
@@ -240,6 +275,7 @@ function PrismTrajApp() {
         const res = await apiClient.getDatasetTrials(activeDatasetId);
         if (cancelled) return;
         setTrials(res.trials);
+        setTrialsDatasetId(activeDatasetId);
         setTree(res.tree);
         const pendingTid = pendingJumpRef.current?.trialId;
         const preferredTrial =
@@ -256,6 +292,7 @@ function PrismTrajApp() {
       } catch {
         if (!cancelled) {
           setTrials([]);
+          setTrialsDatasetId(null);
           setTree(null);
         }
       }
@@ -268,6 +305,7 @@ function PrismTrajApp() {
 
   // Load active trial IR, timeline, raw
   useEffect(() => {
+    staleTabsRef.current.clear();
     if (!activeTrialId) {
       setIr(null);
       setTimeline(null);
@@ -375,10 +413,351 @@ function PrismTrajApp() {
     };
   }, [activeTrialId, reloadTick]);
 
+  // Silent Merge for Live SSE updates (zero focus steal, zero loading flash)
+  const silentSyncDataset = useCallback(
+    async (datasetId: string, ev?: DatasetLiveEvent) => {
+      const seq = ++liveRefreshSeqRef.current;
+
+      if (ev?.dataset) {
+        const updatedDs = ev.dataset;
+        setDatasets((prev) => prev.map((d) => (d.id === updatedDs.id ? updatedDs : d)));
+      }
+
+      try {
+        const trialsRes = await apiClient.getDatasetTrials(datasetId);
+        if (seq !== liveRefreshSeqRef.current || activeDatasetIdRef.current !== datasetId) {
+          return;
+        }
+
+        const curTid = activeTrialIdRef.current;
+        const hasCurrentTrial = Boolean(
+          curTid && trialsRes.trials.some((tr) => tr.id === curTid)
+        );
+        const shouldRefreshActiveTrial =
+          hasCurrentTrial &&
+          (!ev ||
+            Boolean(ev.metadata_changed) ||
+            Boolean(ev.changed_trials?.includes(curTid!)) ||
+            Boolean(ev.added_trials?.includes(curTid!)));
+
+        let freshIr: TrialIR | null = null;
+        let freshTl: TimelineReport | null | undefined = undefined;
+        let freshChanges: ChangesReport | null | undefined = undefined;
+        let freshRaw: TrialRawResponse | null | undefined = undefined;
+        let needTimeline = false;
+        let needChanges = false;
+        let needRaw = false;
+
+        if (shouldRefreshActiveTrial && curTid) {
+          const curTab = activeTabRef.current;
+          needTimeline = curTab === 'timeline';
+          needChanges = curTab === 'changes';
+          needRaw = curTab === 'raw' || rawModalOpenRef.current;
+
+          if (!needTimeline) staleTabsRef.current.add('timeline');
+          if (!needChanges) staleTabsRef.current.add('changes');
+          if (!needRaw) staleTabsRef.current.add('raw');
+
+          [freshIr, freshTl, freshChanges, freshRaw] = await Promise.all([
+            apiClient.getTrialIR(curTid).catch(() => null),
+            needTimeline
+              ? apiClient.getTrialTimeline(curTid).catch(() => null)
+              : Promise.resolve(undefined),
+            needChanges
+              ? apiClient.getTrialChanges(curTid).catch(() => null)
+              : Promise.resolve(undefined),
+            needRaw
+              ? apiClient.getTrialRaw(curTid).catch(() => null)
+              : Promise.resolve(undefined),
+          ]);
+
+          if (seq !== liveRefreshSeqRef.current || activeDatasetIdRef.current !== datasetId) {
+            return;
+          }
+        }
+
+        // Commit dataset, trial list, and active trial updates atomically in one React batch
+        setTrials(trialsRes.trials);
+        setTrialsDatasetId(datasetId);
+        setTree(trialsRes.tree);
+        if (trialsRes.dataset) {
+          const updatedDs = trialsRes.dataset;
+          setDatasets((prev) => prev.map((d) => (d.id === updatedDs.id ? updatedDs : d)));
+        }
+
+        if (!curTid) {
+          if (trialsRes.trials.length > 0) {
+            setActiveTrialId(trialsRes.trials[0].id);
+          }
+        } else if (!hasCurrentTrial) {
+          setActiveTrialId(trialsRes.trials[0]?.id ?? null);
+        } else if (shouldRefreshActiveTrial && activeTrialIdRef.current === curTid) {
+          if (freshIr) {
+            setIr(freshIr);
+          }
+          if (needTimeline && freshTl !== undefined && freshTl !== null) {
+            staleTabsRef.current.delete('timeline');
+            setTimeline(freshTl);
+          }
+          if (needChanges && freshChanges !== undefined && freshChanges !== null) {
+            staleTabsRef.current.delete('changes');
+            setChanges(freshChanges);
+          }
+          if (needRaw && freshRaw !== undefined && freshRaw !== null) {
+            staleTabsRef.current.delete('raw');
+            setRaw(freshRaw);
+          }
+        }
+
+        setLastSyncAt(new Date());
+      } catch {
+        // Silent refresh: never disrupt current UI on transient network error
+      }
+    },
+    []
+  );
+
+  // Silently catch up a secondary tab if live updates arrived while viewing another tab
+  useEffect(() => {
+    const tid = activeTrialId;
+    if (!tid) return;
+    let cancelled = false;
+
+    if (activeTab === 'timeline' && staleTabsRef.current.has('timeline')) {
+      staleTabsRef.current.delete('timeline');
+      apiClient
+        .getTrialTimeline(tid)
+        .then((res) => {
+          if (!cancelled && activeTrialIdRef.current === tid) setTimeline(res);
+        })
+        .catch(() => {});
+    }
+    if (activeTab === 'changes' && staleTabsRef.current.has('changes')) {
+      staleTabsRef.current.delete('changes');
+      apiClient
+        .getTrialChanges(tid)
+        .then((res) => {
+          if (!cancelled && activeTrialIdRef.current === tid) setChanges(res);
+        })
+        .catch(() => {});
+    }
+    if ((activeTab === 'raw' || rawModalOpen) && staleTabsRef.current.has('raw')) {
+      staleTabsRef.current.delete('raw');
+      apiClient
+        .getTrialRaw(tid)
+        .then((res) => {
+          if (!cancelled && activeTrialIdRef.current === tid) setRaw(res);
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, rawModalOpen, activeTrialId]);
+
+  // Reset Live state when switching between datasets
+  useEffect(() => {
+    const prevId = prevDatasetIdForLiveRef.current;
+    prevDatasetIdForLiveRef.current = activeDatasetId;
+    if (prevId !== null && prevId !== activeDatasetId) {
+      sawRunningForDatasetRef.current = false;
+      setLiveAutoStopped(false);
+      setLiveConnected(false);
+      setLiveEnabled(false);
+    }
+  }, [activeDatasetId]);
+
+  // Auto-enable & Auto-stop Live based on watchability, URL &live=1, and running trials
+  useEffect(() => {
+    if (!activeDatasetId) {
+      sawRunningForDatasetRef.current = false;
+      setLiveAutoStopped(false);
+      if (liveEnabled) setLiveEnabled(false);
+      return;
+    }
+
+    if (activeDataset && !isActiveDatasetWatchable) {
+      sawRunningForDatasetRef.current = false;
+      setLiveAutoStopped(false);
+      if (liveEnabled) setLiveEnabled(false);
+      return;
+    }
+
+    if (!activeDataset || !isActiveDatasetWatchable) return;
+
+    if (initialUrl.current.live && !userDisabledLiveForDatasetRef.current.has(activeDatasetId)) {
+      initialUrl.current.live = false;
+      setLiveAutoStopped(false);
+      setLiveEnabled(true);
+      return;
+    }
+
+    if (trialsDatasetId !== activeDatasetId) return;
+
+    const hasRunning = trials.some((tr) => tr.display_status === 'running');
+    if (hasRunning) {
+      if (liveEnabled) {
+        sawRunningForDatasetRef.current = true;
+      } else if (!userDisabledLiveForDatasetRef.current.has(activeDatasetId)) {
+        sawRunningForDatasetRef.current = true;
+        setLiveAutoStopped(false);
+        setLiveEnabled(true);
+      }
+    } else if (liveEnabled && sawRunningForDatasetRef.current) {
+      sawRunningForDatasetRef.current = false;
+      setLiveAutoStopped(true);
+      setLiveEnabled(false);
+    }
+  }, [activeDatasetId, activeDataset, isActiveDatasetWatchable, trials, trialsDatasetId, liveEnabled]);
+
+  // Visibility-aware SSE EventSource lifecycle
+  useEffect(() => {
+    if (!liveEnabled || !activeDatasetId || !isActiveDatasetWatchable) {
+      setLiveConnected(false);
+      return;
+    }
+
+    let es: EventSource | null = null;
+    let closed = false;
+
+    const closeStream = () => {
+      if (es) {
+        es.close();
+        es = null;
+      }
+      setLiveConnected(false);
+    };
+
+    const openStream = () => {
+      if (closed || document.hidden) return;
+      closeStream();
+
+      const source = new EventSource(apiClient.getDatasetEventsUrl(activeDatasetId));
+      es = source;
+
+      source.onopen = () => {
+        if (!closed && es === source) {
+          setLiveConnected(true);
+        }
+      };
+
+      source.onerror = () => {
+        if (!closed && es === source) {
+          setLiveConnected(false);
+        }
+      };
+
+      source.addEventListener('connected', (event: Event) => {
+        if (closed || es !== source) return;
+        setLiveConnected(true);
+        try {
+          const data = JSON.parse((event as MessageEvent).data) as DatasetLiveEvent;
+          if (data.dataset) {
+            const updatedDs = data.dataset;
+            setDatasets((prev) => prev.map((d) => (d.id === updatedDs.id ? updatedDs : d)));
+          }
+          if (data.watchable === false) {
+            sawRunningForDatasetRef.current = false;
+            setLiveEnabled(false);
+            return;
+          }
+          if (data.has_running === true) {
+            sawRunningForDatasetRef.current = true;
+          } else if (data.has_running === false && sawRunningForDatasetRef.current) {
+            void silentSyncDataset(activeDatasetId).then(() => {
+              if (!closed && activeDatasetIdRef.current === activeDatasetId) {
+                sawRunningForDatasetRef.current = false;
+                setLiveAutoStopped(true);
+                setLiveEnabled(false);
+              }
+            });
+            return;
+          }
+          setLastSyncAt(new Date());
+        } catch {
+          // ignore malformed event payload
+        }
+      });
+
+      source.addEventListener('dataset.changed', (event: Event) => {
+        if (closed || es !== source) return;
+        try {
+          const data = JSON.parse((event as MessageEvent).data) as DatasetLiveEvent;
+          if (data.has_running === true) {
+            sawRunningForDatasetRef.current = true;
+          }
+          void silentSyncDataset(activeDatasetId, data).then(() => {
+            if (
+              !closed &&
+              activeDatasetIdRef.current === activeDatasetId &&
+              data.has_running === false &&
+              sawRunningForDatasetRef.current
+            ) {
+              sawRunningForDatasetRef.current = false;
+              setLiveAutoStopped(true);
+              setLiveEnabled(false);
+            }
+          });
+        } catch {
+          void silentSyncDataset(activeDatasetId);
+        }
+      });
+
+      source.addEventListener('dataset.deleted', () => {
+        if (closed || es !== source) return;
+        sawRunningForDatasetRef.current = false;
+        setLiveAutoStopped(false);
+        setLiveEnabled(false);
+        setLiveConnected(false);
+        void refreshDatasets(null);
+      });
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        // Immediately close EventSource so background tabs hold zero HTTP/1.1 slots
+        closeStream();
+      } else if (liveEnabledRef.current && !closed) {
+        openStream();
+        void silentSyncDataset(activeDatasetId);
+      }
+    };
+
+    if (!document.hidden) {
+      openStream();
+    }
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      closed = true;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      closeStream();
+    };
+  }, [liveEnabled, activeDatasetId, isActiveDatasetWatchable, silentSyncDataset, refreshDatasets]);
+
+  const handleToggleLive = useCallback(() => {
+    if (!activeDatasetId || !isActiveDatasetWatchable) return;
+    if (liveEnabled) {
+      userDisabledLiveForDatasetRef.current.add(activeDatasetId);
+      sawRunningForDatasetRef.current = false;
+      setLiveAutoStopped(false);
+      setLiveEnabled(false);
+    } else {
+      userDisabledLiveForDatasetRef.current.delete(activeDatasetId);
+      setLiveAutoStopped(false);
+      sawRunningForDatasetRef.current =
+        trialsDatasetId === activeDatasetId &&
+        trials.some((tr) => tr.display_status === 'running');
+      setLiveEnabled(true);
+    }
+  }, [activeDatasetId, isActiveDatasetWatchable, liveEnabled, trials, trialsDatasetId]);
+
   // URL Deep-Link State Sync
   useEffect(() => {
     const params = new URLSearchParams();
     if (activeDatasetId) params.set('ds', activeDatasetId);
+    if (liveEnabled) params.set('live', '1');
     if (viewMode === 'search') {
       params.set('view', 'search');
       if (searchQuery.trim()) params.set('q', searchQuery.trim());
@@ -410,6 +789,7 @@ function PrismTrajApp() {
     viewMode,
     analyticsSubTab,
     compareContext,
+    liveEnabled,
   ]);
 
   // Active conversation messages list (for j/k navigation)
@@ -695,6 +1075,7 @@ function PrismTrajApp() {
         const updated = await apiClient.reloadDataset(dsId);
         await refreshDatasets(activeDatasetId ?? updated.id);
         setReloadTick((n) => n + 1);
+        setLastSyncAt(new Date());
       } finally {
         setReloadingDatasetId(null);
       }
@@ -777,6 +1158,11 @@ function PrismTrajApp() {
         onReloadDataset={() => {
           void handleReloadDataset(activeDatasetId);
         }}
+        liveEnabled={liveEnabled}
+        liveConnected={liveConnected}
+        lastSyncAt={lastSyncAt}
+        liveAutoStopped={liveAutoStopped}
+        onToggleLive={handleToggleLive}
         onExportDataset={() => {
           if (activeDatasetId) {
             void apiClient.exportDatasetZip(activeDatasetId, activeDataset?.label);

@@ -65,13 +65,18 @@ func isPrecompressedPath(urlPath string) bool {
 	}
 }
 
+func isSSEPath(urlPath string) bool {
+	return strings.HasSuffix(urlPath, "/events")
+}
+
 func isPrecompressedContentType(ct string) bool {
 	ct = strings.ToLower(ct)
 	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
 		ct = strings.TrimSpace(ct[:idx])
 	}
 	switch ct {
-	case "application/zip",
+	case "text/event-stream",
+		"application/zip",
 		"application/gzip",
 		"application/x-gzip",
 		"font/woff2",
@@ -173,7 +178,7 @@ func hasVaryAcceptEncoding(vals []string) bool {
 }
 
 func serveWithGzip(w http.ResponseWriter, r *http.Request, next http.Handler) {
-	if r.Method == http.MethodHead || !acceptsGzip(r.Header.Get("Accept-Encoding")) || isPrecompressedPath(r.URL.Path) {
+	if r.Method == http.MethodHead || !acceptsGzip(r.Header.Get("Accept-Encoding")) || isPrecompressedPath(r.URL.Path) || isSSEPath(r.URL.Path) {
 		next.ServeHTTP(w, r)
 		return
 	}

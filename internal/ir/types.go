@@ -54,6 +54,7 @@ type DatasetSummary struct {
 	Label           string     `json:"label"`
 	SourcePath      string     `json:"source_path"`
 	SourceKind      SourceKind `json:"source_kind"`
+	Watchable       bool       `json:"watchable,omitempty"`
 	Format          FormatKind `json:"format"`
 	JobCount        int        `json:"job_count"`
 	TrialCount      int        `json:"trial_count"`

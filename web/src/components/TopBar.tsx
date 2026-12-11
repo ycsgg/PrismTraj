@@ -30,11 +30,24 @@ interface TopBarProps {
   onOpenDatasets: () => void;
   reloadingDataset?: boolean;
   onReloadDataset?: () => void;
+  liveEnabled?: boolean;
+  liveConnected?: boolean;
+  lastSyncAt?: Date | null;
+  liveAutoStopped?: boolean;
+  onToggleLive?: () => void;
   onExportDataset?: () => void;
   onToggleDark: () => void;
   onCopyLink: () => void;
   onOpenRawModal: () => void;
   onOpenShortcuts: () => void;
+}
+
+function formatSyncTime(date?: Date | null): string {
+  if (!date) return '';
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
 }
 
 export function TopBar({
@@ -48,6 +61,11 @@ export function TopBar({
   onOpenDatasets,
   reloadingDataset = false,
   onReloadDataset,
+  liveEnabled = false,
+  liveConnected = false,
+  lastSyncAt = null,
+  liveAutoStopped = false,
+  onToggleLive,
   onExportDataset,
   onToggleDark,
   onCopyLink,
@@ -66,6 +84,22 @@ export function TopBar({
   const isSearchActive = viewMode === 'search';
   const isAnalyticsActive = viewMode === 'analytics' || viewMode === 'compare';
   const isWorkspaceActive = viewMode === 'workspace';
+  const isWatchable = Boolean(
+    activeDataset &&
+      (activeDataset.watchable ??
+        (activeDataset.source_kind !== 'upload' && activeDataset.source_kind !== 'zip'))
+  );
+  const showReload = Boolean(activeDataset && onReloadDataset);
+  const showLive = Boolean(activeDataset && isWatchable && onToggleLive);
+  const showExport = Boolean(activeDataset && onExportDataset);
+  const syncTimeStr = formatSyncTime(lastSyncAt);
+  const liveTooltip = liveEnabled
+    ? `${t('liveFollow')}: ${liveConnected ? t('liveWatching') : t('liveConnecting')}${
+        syncTimeStr ? ` · ${t('liveLastSync')} ${syncTimeStr}` : ''
+      } (${t('liveClickToDisable')})`
+    : `${t('liveFollow')}: ${liveAutoStopped ? t('liveAutoStopped') : t('livePaused')}${
+        syncTimeStr ? ` · ${t('liveLastSync')} ${syncTimeStr}` : ''
+      } (${t('liveClickToEnable')})`;
 
   return (
     <header className="shrink-0 bg-[var(--pt-surface)] border-b border-[var(--pt-border)] z-30">
@@ -169,13 +203,13 @@ export function TopBar({
             </button>
           </div>
 
-          {/* Dataset Selector + Inline Reload Button */}
-          <div className="inline-flex items-center min-w-0 max-w-[260px] sm:max-w-[340px]">
+          {/* Dataset Selector + Inline Reload / Live / Export Buttons */}
+          <div className="inline-flex items-stretch min-w-0 max-w-[300px] sm:max-w-[420px] lg:max-w-[500px]">
             <button
               type="button"
               onClick={onOpenDatasets}
               className={`flex items-center gap-2 px-2.5 py-1 border border-[var(--pt-border)] bg-[var(--pt-surface-2)] hover:border-blue-500/50 transition min-w-0 cursor-pointer ${
-                activeDataset && onReloadDataset ? 'rounded-l-lg border-r-0' : 'rounded-lg'
+                showReload || showLive || showExport ? 'rounded-l-lg border-r-0' : 'rounded-lg'
               }`}
             >
               <Database className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
@@ -191,25 +225,59 @@ export function TopBar({
                 {datasetsCount}
               </span>
             </button>
-            {activeDataset && onReloadDataset && (
+            {showReload && (
               <button
                 type="button"
                 onClick={onReloadDataset}
                 disabled={reloadingDataset}
                 title={reloadingDataset ? t('reloadingDataset') : t('reloadDataset')}
-                className={`px-2 py-1.5 border border-[var(--pt-border)] bg-[var(--pt-surface-2)] hover:border-blue-500/50 hover:text-blue-600 dark:hover:text-blue-400 text-[var(--pt-text-secondary)] disabled:opacity-60 transition cursor-pointer shrink-0 ${
-                  onExportDataset ? 'border-r-0' : 'rounded-r-lg'
+                className={`inline-flex items-center px-2 py-1 border border-[var(--pt-border)] bg-[var(--pt-surface-2)] hover:border-blue-500/50 hover:text-blue-600 dark:hover:text-blue-400 text-[var(--pt-text-secondary)] disabled:opacity-60 transition cursor-pointer shrink-0 ${
+                  showLive || showExport ? 'border-r-0' : 'rounded-r-lg'
                 }`}
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${reloadingDataset ? 'animate-spin text-blue-600 dark:text-blue-400' : ''}`} />
               </button>
             )}
-            {activeDataset && onExportDataset && (
+            {showLive && (
+              <button
+                type="button"
+                onClick={onToggleLive}
+                title={liveTooltip}
+                aria-pressed={liveEnabled}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 border text-[11.5px] transition cursor-pointer shrink-0 ${
+                  showExport ? 'border-r-0' : 'rounded-r-lg'
+                } ${
+                  liveEnabled
+                    ? 'border-emerald-500/45 bg-emerald-500/12 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-semibold hover:bg-emerald-500/20'
+                    : 'border-[var(--pt-border)] bg-[var(--pt-surface-2)] text-[var(--pt-text-secondary)] font-medium hover:text-[var(--pt-text)] hover:border-blue-500/50'
+                }`}
+              >
+                <span className="relative flex h-2 w-2 shrink-0">
+                  {liveEnabled && (
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                  )}
+                  <span
+                    className={`relative inline-flex rounded-full h-2 w-2 ${
+                      liveEnabled
+                        ? 'bg-emerald-500'
+                        : 'bg-[var(--pt-text-muted)]/45'
+                    }`}
+                  />
+                </span>
+                <span>{t('liveLabel')}</span>
+                {liveEnabled && syncTimeStr && (
+                  <span className="hidden lg:inline font-mono text-[10px] tabular-nums opacity-80">
+                    {syncTimeStr}
+                  </span>
+                )}
+              </button>
+            )}
+            {showExport && (
               <button
                 type="button"
                 onClick={onExportDataset}
                 title={t('exportDataset')}
-                className="px-2 py-1.5 rounded-r-lg border border-[var(--pt-border)] bg-[var(--pt-surface-2)] hover:border-blue-500/50 hover:text-blue-600 dark:hover:text-blue-400 text-[var(--pt-text-secondary)] transition cursor-pointer shrink-0"
+                className="inline-flex items-center px-2 py-1 rounded-r-lg border border-[var(--pt-border)] bg-[var(--pt-surface-2)] hover:border-blue-500/50 hover:text-blue-600 dark:hover:text-blue-400 text-[var(--pt-text-secondary)] transition cursor-pointer shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
               </button>

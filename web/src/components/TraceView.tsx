@@ -7,6 +7,7 @@ import {
   List,
   Zap,
   ArrowLeftRight,
+  ArrowDown,
   GitBranch,
   Pin,
   Maximize2,
@@ -73,10 +74,19 @@ export function TraceView({
   const listRef = useRef<VirtualMessageListHandle>(null);
   const [hitIdx, setHitIdx] = useState(0);
   const [showHitsList, setShowHitsList] = useState(false);
+  const prevStreamRef = useRef<{
+    convKey: string;
+    msgCount: number;
+    turnCount: number;
+  } | null>(null);
+  const isNearBottomRef = useRef<boolean>(false);
+  const [pendingNewTurns, setPendingNewTurns] = useState(0);
+  const [pendingNewMsgs, setPendingNewMsgs] = useState(0);
 
   const activeConv: Conversation =
     ir.conversations.find((c) => c.id === activeConvId) ?? ir.conversations[0];
   const resolvedConvId = activeConv?.id ?? activeConvId;
+  const convKey = `${ir.summary.id}:${resolvedConvId}`;
 
   const streamItems = useMemo<VirtualStreamItem[]>(() => {
     if (!activeConv) return [];
@@ -104,6 +114,89 @@ export function TraceView({
     () => activeConv?.segments.flatMap((s) => s.messages) ?? [],
     [activeConv]
   );
+
+  const turnCount = useMemo(() => {
+    let maxTurn = 0;
+    let assistantCount = 0;
+    for (const m of allMessages) {
+      if (typeof m.turn === 'number' && m.turn > maxTurn) {
+        maxTurn = m.turn;
+      }
+      if (m.role === 'assistant') {
+        assistantCount++;
+      }
+    }
+    return maxTurn > 0 ? maxTurn : assistantCount;
+  }, [allMessages]);
+
+  const handleNearBottomChange = useCallback((nearBottom: boolean) => {
+    isNearBottomRef.current = nearBottom;
+    if (nearBottom) {
+      setPendingNewTurns(0);
+      setPendingNewMsgs(0);
+    }
+  }, []);
+
+  const handleJumpToBottom = useCallback(() => {
+    setPendingNewTurns(0);
+    setPendingNewMsgs(0);
+    isNearBottomRef.current = true;
+    listRef.current?.scrollToBottom(true);
+  }, []);
+
+  // Smart bottom-follow & floating new-turns pill when live messages append
+  useEffect(() => {
+    const prev = prevStreamRef.current;
+
+    // Initial mount or trial / subagent conversation switch
+    if (!prev || prev.convKey !== convKey) {
+      prevStreamRef.current = {
+        convKey,
+        msgCount: allMessages.length,
+        turnCount,
+      };
+      setPendingNewTurns(0);
+      setPendingNewMsgs(0);
+      const rafId = requestAnimationFrame(() => {
+        isNearBottomRef.current = listRef.current?.isNearBottom(80) ?? false;
+      });
+      return () => cancelAnimationFrame(rafId);
+    }
+
+    if (allMessages.length > prev.msgCount) {
+      const turnDelta = Math.max(0, turnCount - prev.turnCount);
+      const msgDelta = allMessages.length - prev.msgCount;
+      const shouldFollow =
+        isNearBottomRef.current || (listRef.current?.isNearBottom(80) ?? false);
+
+      prevStreamRef.current = {
+        convKey,
+        msgCount: allMessages.length,
+        turnCount,
+      };
+
+      if (shouldFollow) {
+        setPendingNewTurns(0);
+        setPendingNewMsgs(0);
+        const rafId = requestAnimationFrame(() => {
+          listRef.current?.scrollToBottom(true);
+        });
+        return () => cancelAnimationFrame(rafId);
+      } else {
+        if (turnDelta > 0) {
+          setPendingNewTurns((n) => n + turnDelta);
+        }
+        setPendingNewMsgs((m) => m + msgDelta);
+      }
+      return;
+    }
+
+    prevStreamRef.current = {
+      convKey,
+      msgCount: allMessages.length,
+      turnCount,
+    };
+  }, [convKey, allMessages.length, turnCount]);
 
   // Map tool_call_id -> msg_ref so tool_result can jump to tool_use
   const toolCallToMsgRef = useMemo(() => {
@@ -490,14 +583,33 @@ export function TraceView({
       )}
 
       {/* Message Stream (variable-height virtualized when > 80 items) */}
-      <VirtualMessageList
-        ref={listRef}
-        items={streamItems}
-        resetKey={`${ir.summary.id}:${resolvedConvId}`}
-        expandedRefs={expandedRefs}
-        renderSegmentDivider={renderSegmentDivider}
-        renderMessage={renderMessage}
-      />
+      <div className="relative flex-1 flex flex-col min-h-0">
+        <VirtualMessageList
+          ref={listRef}
+          items={streamItems}
+          resetKey={convKey}
+          expandedRefs={expandedRefs}
+          renderSegmentDivider={renderSegmentDivider}
+          renderMessage={renderMessage}
+          onNearBottomChange={handleNearBottomChange}
+        />
+
+        {(pendingNewTurns > 0 || pendingNewMsgs > 0) && (
+          <button
+            type="button"
+            onClick={handleJumpToBottom}
+            title={t('liveJumpToBottom')}
+            className="absolute bottom-4 right-5 z-20 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[12px] font-semibold shadow-lg shadow-emerald-950/25 border border-emerald-400/40 transition cursor-pointer"
+          >
+            <ArrowDown className="w-3.5 h-3.5" />
+            <span className="tabular-nums">
+              {pendingNewTurns > 0
+                ? t('liveNewTurns').replace('{n}', String(pendingNewTurns))
+                : t('liveNewMsgs').replace('{n}', String(pendingNewMsgs))}
+            </span>
+          </button>
+        )}
+      </div>
     </div>
   );
 }

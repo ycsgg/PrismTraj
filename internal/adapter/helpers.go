@@ -912,6 +912,11 @@ func buildToolStats(tr *ir.TrialIR) {
 	tr.ToolStats = out
 }
 
+// BuildFileTree builds a clean hierarchical FileTreeNode for the sidebar file browser.
+func BuildFileTree(rootName string, trials []*ir.TrialRecord) *ir.FileTreeNode {
+	return buildFileTree(rootName, trials)
+}
+
 // buildFileTree builds a clean hierarchical FileTreeNode for the sidebar file browser.
 func buildFileTree(rootName string, trials []*ir.TrialRecord) *ir.FileTreeNode {
 	root := &ir.FileTreeNode{
@@ -996,6 +1001,7 @@ func finalizeDatasetSummary(bundle *ir.DatasetBundle) {
 			}
 		}
 	}
+	bundle.Summary.Watchable = bundle.Summary.SourceKind == ir.SourceDir || bundle.Summary.SourceKind == ir.SourceFile
 	bundle.Summary.JobCount = len(bundle.Jobs)
 	bundle.Summary.TrialCount = len(bundle.Trials)
 	bundle.Summary.PassedCount = passed

@@ -65,6 +65,11 @@ func LoadPath(path string, sourceKind ir.SourceKind, label string) (*ir.DatasetB
 	return loadGenericDir(absPath, datasetID, sourceKind, label)
 }
 
+// IsSinglePrismBenchDir reports whether dir is a single PrismBench job or export directory.
+func IsSinglePrismBenchDir(dir string) bool {
+	return isPrismBenchExportDir(dir) || isPrismBenchJobDir(dir)
+}
+
 func isPrismBenchExportDir(dir string) bool {
 	data, err := os.ReadFile(filepath.Join(dir, "schema.json"))
 	if err != nil {

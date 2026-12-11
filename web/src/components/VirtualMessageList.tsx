@@ -24,6 +24,8 @@ export type VirtualStreamItem =
 
 export interface VirtualMessageListHandle {
   scrollToRef: (ref: string, options?: { forceCenter?: boolean }) => void;
+  isNearBottom: (thresholdPx?: number) => boolean;
+  scrollToBottom: (smooth?: boolean) => void;
 }
 
 interface VirtualMessageListProps {
@@ -32,6 +34,7 @@ interface VirtualMessageListProps {
   expandedRefs: Set<string>;
   renderSegmentDivider: (segment: Segment) => React.ReactNode;
   renderMessage: (message: Message) => React.ReactNode;
+  onNearBottomChange?: (nearBottom: boolean) => void;
 }
 
 const VIRTUALIZE_THRESHOLD = 80;
@@ -40,6 +43,7 @@ const ESTIMATED_DIVIDER_HEIGHT = 68;
 const OVERSCAN_PX = 600;
 const OVERSCAN_ITEMS = 12;
 const STREAM_PADDING_TOP = 12; // matches py-3 (12px)
+const DEFAULT_NEAR_BOTTOM_THRESHOLD = 80;
 
 function findIndexAtOffset(offsets: Float64Array, count: number, y: number): number {
   if (count <= 1 || y <= 0) return 0;
@@ -135,7 +139,7 @@ const VirtualSlot = React.memo(function VirtualSlot({
 
 export const VirtualMessageList = forwardRef<VirtualMessageListHandle, VirtualMessageListProps>(
   function VirtualMessageList(
-    { items, resetKey, expandedRefs, renderSegmentDivider, renderMessage },
+    { items, resetKey, expandedRefs, renderSegmentDivider, renderMessage, onNearBottomChange },
     ref
   ) {
     const isVirtualized = items.length > VIRTUALIZE_THRESHOLD;
@@ -152,6 +156,9 @@ export const VirtualMessageList = forwardRef<VirtualMessageListHandle, VirtualMe
 
     const isProgrammaticJumpRef = useRef(false);
     const jumpRafIdsRef = useRef<number[]>([]);
+    const onNearBottomChangeRef = useRef(onNearBottomChange);
+    onNearBottomChangeRef.current = onNearBottomChange;
+    const lastNearBottomRef = useRef<boolean | null>(null);
 
     const [measureVersion, setMeasureVersion] = useState(0);
     const [, setRangeTick] = useState(0);
@@ -164,6 +171,7 @@ export const VirtualMessageList = forwardRef<VirtualMessageListHandle, VirtualMe
       heightsRef.current.clear();
       scrollTopRef.current = 0;
       renderedRangeRef.current = { start: 0, end: -1 };
+      lastNearBottomRef.current = null;
     }
 
     // Keep latest props/derived arrays accessible inside observers & imperative handles
@@ -426,11 +434,24 @@ export const VirtualMessageList = forwardRef<VirtualMessageListHandle, VirtualMe
       [getItemObserver, scheduleMeasureFlush]
     );
 
+    const computeIsNearBottom = useCallback((thresholdPx = DEFAULT_NEAR_BOTTOM_THRESHOLD): boolean => {
+      const container = containerRef.current;
+      if (!container) return true;
+      return container.scrollHeight - container.scrollTop - container.clientHeight <= thresholdPx;
+    }, []);
+
     const handleScroll = useCallback(() => {
       const container = containerRef.current;
       if (!container) return;
       const st = container.scrollTop;
       scrollTopRef.current = st;
+
+      const nearBottom =
+        container.scrollHeight - st - container.clientHeight <= DEFAULT_NEAR_BOTTOM_THRESHOLD;
+      if (lastNearBottomRef.current !== nearBottom) {
+        lastNearBottomRef.current = nearBottom;
+        onNearBottomChangeRef.current?.(nearBottom);
+      }
 
       if (itemsRef.current.length <= VIRTUALIZE_THRESHOLD) return;
 
@@ -457,6 +478,86 @@ export const VirtualMessageList = forwardRef<VirtualMessageListHandle, VirtualMe
     useImperativeHandle(
       ref,
       () => ({
+        isNearBottom(thresholdPx = DEFAULT_NEAR_BOTTOM_THRESHOLD): boolean {
+          return computeIsNearBottom(thresholdPx);
+        },
+
+        scrollToBottom(smooth = true) {
+          const container = containerRef.current;
+          if (!container) return;
+
+          cancelPendingJump();
+
+          const getBottomTop = () => {
+            const c = containerRef.current;
+            if (!c) return 0;
+            return Math.max(0, c.scrollHeight - c.clientHeight);
+          };
+
+          // Non-virtualized path
+          if (itemsRef.current.length <= VIRTUALIZE_THRESHOLD) {
+            const target = getBottomTop();
+            if (smooth) {
+              container.scrollTo({ top: target, behavior: 'smooth' });
+            } else {
+              container.scrollTop = target;
+            }
+            scrollTopRef.current = target;
+            return;
+          }
+
+          // Virtualized path: refine across rAF passes as newly mounted bottom rows measure
+          isProgrammaticJumpRef.current = true;
+          const initialTarget = getBottomTop();
+          const useSmooth =
+            smooth &&
+            Math.abs(initialTarget - container.scrollTop) <=
+              Math.max(container.clientHeight * 2.5, 1600);
+
+          if (useSmooth) {
+            container.scrollTo({ top: initialTarget, behavior: 'smooth' });
+          } else {
+            container.scrollTop = initialTarget;
+          }
+          scrollTopRef.current = initialTarget;
+          setRangeTick((t) => t + 1);
+
+          let lastScrollHeight = container.scrollHeight;
+          const refineBottom = (remainingPasses: number, stablePasses: number) => {
+            const id = requestAnimationFrame(() => {
+              if (!isProgrammaticJumpRef.current || !containerRef.current) return;
+              const c = containerRef.current;
+              const nextBottom = Math.max(0, c.scrollHeight - c.clientHeight);
+              const heightChanged = Math.abs(c.scrollHeight - lastScrollHeight) > 1;
+              lastScrollHeight = c.scrollHeight;
+
+              if (heightChanged || (!useSmooth && Math.abs(c.scrollTop - nextBottom) > 2)) {
+                if (useSmooth) {
+                  c.scrollTo({ top: nextBottom, behavior: 'smooth' });
+                } else {
+                  c.scrollTop = nextBottom;
+                }
+                scrollTopRef.current = nextBottom;
+                setRangeTick((t) => t + 1);
+              } else if (useSmooth && remainingPasses === 1 && Math.abs(c.scrollTop - nextBottom) > 2) {
+                c.scrollTo({ top: nextBottom, behavior: 'smooth' });
+                scrollTopRef.current = nextBottom;
+                setRangeTick((t) => t + 1);
+              }
+
+              const nextStable = heightChanged ? 0 : stablePasses + 1;
+              if (remainingPasses > 1 && nextStable < 4) {
+                refineBottom(remainingPasses - 1, nextStable);
+              } else {
+                isProgrammaticJumpRef.current = false;
+              }
+            });
+            jumpRafIdsRef.current.push(id);
+          };
+
+          refineBottom(8, 0);
+        },
+
         scrollToRef(targetRef: string, options?: { forceCenter?: boolean }) {
           const container = containerRef.current;
           if (!container || !targetRef) return;
@@ -546,7 +647,7 @@ export const VirtualMessageList = forwardRef<VirtualMessageListHandle, VirtualMe
           refineScroll(3);
         },
       }),
-      [cancelPendingJump]
+      [cancelPendingJump, computeIsNearBottom]
     );
 
     let content: React.ReactNode;
